@@ -1,0 +1,10 @@
+// typology v0.1.0 — pure building-typology resolver (Wave 11 Phase 2).
+// L1 pure library: no `needs`, no `fails` beyond JSON parsing, no I/O.
+Package {
+    name: "typology"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "geom" },
+        Dep { name: "geodesy" }
+    ]
+}

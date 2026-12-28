@@ -1,0 +1,691 @@
+// typology v0.1.0 tests — rule/table resolver over synthetic cases and the
+// four real Wave 11 loc bundles (tests/fixtures/loc/<site>/buildings.json,
+// copied from the app fixtures; provenance in tests/fixtures/loc/NOTES.md).
+
+priv fn t_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+// Starting input: id + region, everything else absent.
+priv fn t_in(id: str, region_name: str) -> typology.TypologyInput {
+    let x = typology.TypologyInput.empty(id)
+    x.region_name = region_name.clone()
+    x
+}
+
+// Square ring: (0,0)-(10,0)-(10,10)-(0,10) -> area 100, fill 1.
+priv fn t_square() -> Vec<typology.FootPt> {
+    let r = Vec.with_capacity<typology.FootPt>(4u64)
+    r.push(typology.FootPt.new(0.0, 0.0))
+    r.push(typology.FootPt.new(10.0, 0.0))
+    r.push(typology.FootPt.new(10.0, 10.0))
+    r.push(typology.FootPt.new(0.0, 10.0))
+    r
+}
+
+// L-shaped ring: 10x4 leg + 4x4 leg -> area 56, OBB 10x8 = 80, fill 0.70.
+priv fn t_lshape() -> Vec<typology.FootPt> {
+    let r = Vec.with_capacity<typology.FootPt>(6u64)
+    r.push(typology.FootPt.new(0.0, 0.0))
+    r.push(typology.FootPt.new(10.0, 0.0))
+    r.push(typology.FootPt.new(10.0, 4.0))
+    r.push(typology.FootPt.new(4.0, 4.0))
+    r.push(typology.FootPt.new(4.0, 8.0))
+    r.push(typology.FootPt.new(0.0, 8.0))
+    r
+}
+
+test "typology: version, enum tables and names" {
+    assert typology.version() == "0.1.0" && typology.VERSION == "0.1.0"
+    assert typology.ARCHETYPE_COUNT == 10u64 && typology.ROOF_COUNT == 6u64 && typology.STYLE_COUNT == 7u64
+    assert typology.archetype_name(typology.Archetype.DetachedHouse) == "detached_house"
+    assert typology.archetype_name(typology.Archetype.WarehouseShed) == "warehouse_shed"
+    assert typology.archetype_name(typology.Archetype.GlassTower) == "glass_tower"
+    assert typology.archetype_index(typology.Archetype.DetachedHouse) == 0u64
+    assert typology.archetype_index(typology.Archetype.GlassTower) == 4u64
+    assert typology.archetype_index(typology.Archetype.Unknown) == 9u64
+    assert typology.roof_name(typology.RoofForm.DfHip) == "df_hip"
+    assert typology.roof_index(typology.RoofForm.Flat) == 0u64 && typology.roof_index(typology.RoofForm.DfHip) == 5u64
+    assert typology.style_name(typology.Style.Siding) == "siding"
+    assert typology.style_index(typology.Style.Glass) == 2u64
+    assert typology.material_name(typology.Material.Metal) == "metal"
+    assert typology.FLOOR_H_M == 3.1 && typology.TOWER_MIN_HEIGHT_M == 45.0 && typology.NEAR_RECT_FILL == 0.90
+    // Hash determinism: fixed values, no RNG state.
+    assert typology.hash_str("abc".clone()) == typology.hash_str("abc".clone())
+    assert typology.hash_str("abc".clone()) != typology.hash_str("abd".clone())
+    assert typology.pct(typology.hash_str("3569".clone()), 1u64) < 100u64
+}
+
+test "typology: footprint helpers (area, perimeter, bounds, OBB, rect fill, frame)" {
+    let sq = t_square()
+    assert t_close(typology.ring_area(sq.view_of()), 100.0, 1e-9)
+    assert t_close(typology.ring_signed_area(sq.view_of()), 100.0, 1e-9)
+    assert t_close(typology.ring_perimeter(sq.view_of()), 40.0, 1e-9)
+    let b = typology.ring_bounds(sq.view_of())
+    assert t_close(b.x, 0.0, 1e-9) && t_close(b.y, 0.0, 1e-9) && t_close(b.w, 10.0, 1e-9) && t_close(b.h, 10.0, 1e-9)
+    let o = typology.obb_of(sq.view_of())
+    assert t_close(o.area, 100.0, 1e-6) && t_close(o.w, 10.0, 1e-6) && t_close(o.h, 10.0, 1e-6)
+    assert t_close(typology.rect_fill(sq.view_of()), 1.0, 1e-9)
+    assert typology.convex_hull(sq.view_of()).len() == 4u64
+    // L-shape: area 56, OBB 80, fill 0.70 < 0.90 (complex footprint).
+    let l = t_lshape()
+    assert t_close(typology.ring_area(l.view_of()), 56.0, 1e-9)
+    let lo = typology.obb_of(l.view_of())
+    assert t_close(lo.area, 80.0, 1e-6)
+    let lf = typology.rect_fill(l.view_of())
+    assert lf < typology.NEAR_RECT_FILL && t_close(lf, 0.70, 1e-6)
+    // Degenerate ring -> area 0, fill 0, tiny hull.
+    let tiny = Vec.with_capacity<typology.FootPt>(2u64)
+    tiny.push(typology.FootPt.new(0.0, 0.0))
+    tiny.push(typology.FootPt.new(1.0, 0.0))
+    assert typology.ring_area(tiny.view_of()) == 0.0 && typology.rect_fill(tiny.view_of()) == 0.0
+    // Local frame helper (geodesy): origin projects to (0,0), +0.001 deg east = m_per_deg_lon * 0.001.
+    let f = typology.frame_from_center(41.8781, -87.6298)
+    let o0 = typology.frame_project(f, 41.8781, -87.6298)
+    assert t_close(o0.x, 0.0, 1e-9) && t_close(o0.z, 0.0, 1e-9)
+    let o1 = typology.frame_project(f, 41.8781 + 0.001, -87.6298 + 0.001)
+    assert t_close(o1.x, f.m_per_deg_lon * 0.001, 1e-6)
+    assert t_close(o1.z, -f.m_per_deg_lat * 0.001, 1e-6)
+    assert t_close(typology.frame_origin(f).lat_deg, 41.8781, 1e-12)
+    // Plausible metres/degree at Chicago latitude (~82.9 km east, ~111.3 km north).
+    assert f.m_per_deg_lon > 82000.0 && f.m_per_deg_lon < 84000.0
+    assert f.m_per_deg_lat > 110000.0 && f.m_per_deg_lat < 113000.0
+}
+
+test "typology: storeys and height (priority order + helpers)" {
+    assert typology.stores_from_height(15.3) == 5u32
+    assert typology.stores_from_height(3.1) == 1u32
+    assert typology.stores_from_height(0.0) == 1u32
+    assert typology.stores_from_height(-5.0) == 1u32
+    assert typology.stores_from_height(99999.0) == 200u32
+    assert t_close(typology.height_from_storeys(2u32), 6.2, 1e-9)
+    assert t_close(typology.height_from_storeys(5u32), 15.5, 1e-9)
+    // num_floors > levels > height/3.1 > storeys_context > archetype prior.
+    let x = t_in("s1", "chicago".clone())
+    assert typology.resolve_storeys(x.clone()) == 2u32   // empty -> Unknown prior 2
+    x.storeys_context = .Some(7u32)
+    assert typology.resolve_storeys(x.clone()) == 7u32
+    x.height_m = .Some(15.3)
+    assert typology.resolve_storeys(x.clone()) == 5u32
+    x.levels = .Some(3u32)
+    assert typology.resolve_storeys(x.clone()) == 3u32
+    x.num_floors = .Some(9u32)
+    assert typology.resolve_storeys(x.clone()) == 9u32
+    // Height: explicit wins; else storeys*3.1 + archetype roof allowance.
+    let h = t_in("h1", "chicago".clone())
+    h.class = .Some("house".clone())
+    h.height_m = .Some(8.4)
+    assert t_close(typology.resolve_height(h.clone(), typology.Archetype.DetachedHouse, 2u32), 8.4, 1e-9)
+    h.height_m = .None
+    assert t_close(typology.resolve_height(h.clone(), typology.Archetype.DetachedHouse, 2u32), 6.2 + 2.5, 1e-9)
+    assert t_close(typology.resolve_height(h.clone(), typology.Archetype.WarehouseShed, 1u32), 3.1 + 0.4, 1e-9)
+    assert t_close(typology.resolve_height(h.clone(), typology.Archetype.Unknown, 2u32), 6.2 + 0.8, 1e-9)
+    let s = typology.resolve(h.clone())
+    assert s.archetype == typology.Archetype.DetachedHouse && s.storeys == 2u32
+    assert t_close(s.height_m, 8.7, 1e-9)
+}
+
+test "typology: archetype rules (class/subtype -> OSM tag -> landuse + height band)" {
+    // Overture class wins.
+    let a = t_in("a1", "chicago".clone())
+    a.class = .Some("office".clone())
+    a.height_m = .Some(20.0)
+    a.footprint_area = 900.0
+    assert typology.resolve_archetype(a.clone()) == typology.Archetype.MidRiseOffice
+    // Towers: >= 45 m or >= 13 storeys promote commercial/residential to GlassTower.
+    a.height_m = .Some(120.0)
+    assert typology.resolve_archetype(a.clone()) == typology.Archetype.GlassTower
+    let t2 = t_in("a2", "chicago".clone())
+    t2.class = .Some("apartments".clone())
+    t2.num_floors = .Some(15u32)
+    assert typology.resolve_archetype(t2.clone()) == typology.Archetype.GlassTower
+    // subtype fills a missing class (golden (None, commercial) records).
+    let st = t_in("a3", "golden".clone())
+    st.subtype = .Some("commercial".clone())
+    assert typology.resolve_archetype(st.clone()) == typology.Archetype.MidRiseOffice
+    // OSM building tag used only when not "yes".
+    let o = t_in("a4", "chicago".clone())
+    o.osm_building = .Some("yes".clone())
+    o.landuse = .Some("residential".clone())
+    o.footprint_area = 110.0
+    o.height_m = .Some(7.0)
+    assert typology.resolve_archetype(o.clone()) == typology.Archetype.DetachedHouse
+    o.osm_building = .Some("warehouse".clone())
+    assert typology.resolve_archetype(o.clone()) == typology.Archetype.WarehouseShed
+    o.osm_building = .Some("parking".clone())
+    assert typology.resolve_archetype(o.clone()) == typology.Archetype.Parking
+    o.osm_building = .Some("garage".clone())
+    assert typology.resolve_archetype(o.clone()) == typology.Archetype.OutbuildingGarage
+    o.osm_building = .Some("church".clone())
+    assert typology.resolve_archetype(o.clone()) == typology.Archetype.Civic
+    o.osm_building = .Some("terrace".clone())
+    assert typology.resolve_archetype(o.clone()) == typology.Archetype.SemiTerrace
+    o.osm_building = .Some("apartments".clone())
+    assert typology.resolve_archetype(o.clone()) == typology.Archetype.LowRiseApartment
+    // landuse + height band: industrial -> warehouse; residential -> house/apt;
+    // commercial -> midrise; university/religious -> civic; garage landuse -> parking.
+    let l = t_in("a5", "chicago".clone())
+    l.landuse = .Some("industrial".clone())
+    l.footprint_area = 800.0
+    l.height_m = .Some(6.0)
+    assert typology.resolve_archetype(l.clone()) == typology.Archetype.WarehouseShed
+    l.footprint_area = 80.0
+    l.height_m = .Some(3.0)
+    assert typology.resolve_archetype(l.clone()) == typology.Archetype.OutbuildingGarage
+    l.landuse = .Some("residential".clone())
+    l.footprint_area = 150.0
+    l.height_m = .Some(6.5)
+    assert typology.resolve_archetype(l.clone()) == typology.Archetype.DetachedHouse
+    l.footprint_area = 380.0
+    l.height_m = .Some(9.0)
+    assert typology.resolve_archetype(l.clone()) == typology.Archetype.LowRiseApartment
+    l.landuse = .Some("commercial".clone())
+    assert typology.resolve_archetype(l.clone()) == typology.Archetype.MidRiseOffice
+    l.landuse = .Some("university".clone())
+    assert typology.resolve_archetype(l.clone()) == typology.Archetype.Civic
+    l.landuse = .Some("garages".clone())
+    assert typology.resolve_archetype(l.clone()) == typology.Archetype.Parking
+    // No class, no specific OSM tag, no landuse: pure height / footprint band.
+    let b = t_in("a6", "golden".clone())
+    b.osm_building = .Some("yes".clone())
+    b.height_m = .Some(6.0)
+    b.footprint_area = 120.0
+    assert typology.resolve_archetype(b.clone()) == typology.Archetype.DetachedHouse
+    b.footprint_area = 1600.0
+    assert typology.resolve_archetype(b.clone()) == typology.Archetype.WarehouseShed
+    b.footprint_area = 600.0
+    b.height_m = .Some(18.0)
+    assert typology.resolve_archetype(b.clone()) == typology.Archetype.MidRiseOffice
+    b.height_m = .Some(60.0)
+    assert typology.resolve_archetype(b.clone()) == typology.Archetype.GlassTower
+    // Sheds split by footprint size; service joins warehouse when large.
+    let sh = t_in("a7", "chicago".clone())
+    sh.class = .Some("shed".clone())
+    sh.footprint_area = 60.0
+    assert typology.resolve_archetype(sh.clone()) == typology.Archetype.OutbuildingGarage
+    sh.footprint_area = 400.0
+    assert typology.resolve_archetype(sh.clone()) == typology.Archetype.WarehouseShed
+    sh.class = .Some("service".clone())
+    sh.footprint_area = 700.0
+    assert typology.resolve_archetype(sh.clone()) == typology.Archetype.WarehouseShed
+    sh.footprint_area = 120.0
+    assert typology.resolve_archetype(sh.clone()) == typology.Archetype.OutbuildingGarage
+    // Fully empty input -> Unknown.
+    assert typology.resolve_archetype(t_in("a8", "".clone())) == typology.Archetype.Unknown
+}
+
+test "typology: roof form (explicit roof_shape, OBB gable/hip vs distance-field hip, saw-tooth, mansard)" {
+    // Explicit roof_shape parsing.
+    assert typology.parse_roof_shape(.Some("gabled".clone())) == .Some(typology.RoofForm.Gable)
+    assert typology.parse_roof_shape(.Some("hipped".clone())) == .Some(typology.RoofForm.Hip)
+    assert typology.parse_roof_shape(.Some("flat".clone())) == .Some(typology.RoofForm.Flat)
+    assert typology.parse_roof_shape(.Some("sawtooth".clone())) == .Some(typology.RoofForm.SawTooth)
+    assert typology.parse_roof_shape(.Some("mansard".clone())) == .Some(typology.RoofForm.Mansard)
+    assert typology.parse_roof_shape(.Some("pyramidal".clone())) == .Some(typology.RoofForm.Hip)
+    assert typology.parse_roof_shape(.Some("round".clone())) == .None
+    assert typology.parse_roof_shape(.None) == .None
+    // House, near-rect (fill >= 0.90): gable 60 % / hip 40 % by hash of id, both in the mix.
+    let gable = 0u64
+    let hip = 0u64
+    let k = 0u64
+    while k < 200u64 {
+        let id = "house-${k}"
+        let h = t_in(id, "chicago".clone())
+        h.class = .Some("house".clone())
+        h.footprint_area = 120.0
+        h.obb_fill = 1.0
+        h.height_m = .Some(7.0)
+        let rf = typology.resolve(h.clone()).roof_form
+        if rf == typology.RoofForm.Gable {
+            gable += 1u64
+        }
+        if rf == typology.RoofForm.Hip {
+            hip += 1u64
+        }
+        assert rf == typology.RoofForm.Gable || rf == typology.RoofForm.Hip
+        k += 1u64
+    }
+    assert gable > 90u64 && hip > 50u64 && gable + hip == 200u64
+    // House, complex footprint (fill < 0.90): distance-field hip (spike 0b.1 policy).
+    let c = t_in("complex-house", "chicago".clone())
+    c.class = .Some("house".clone())
+    c.footprint_area = 140.0
+    c.obb_fill = 0.70
+    c.height_m = .Some(7.0)
+    assert typology.resolve(c.clone()).roof_form == typology.RoofForm.DfHip
+    assert t_close(typology.resolve(c.clone()).roof_pitch_deg, 30.0, 1e-9)
+    // Explicit roof_shape overrides the prior (including a complex footprint).
+    c.roof_shape = .Some("gabled".clone())
+    assert typology.resolve(c.clone()).roof_form == typology.RoofForm.Gable
+    assert t_close(typology.resolve(c.clone()).roof_pitch_deg, 35.0, 1e-9)
+    // Outbuilding: near-rect gable/hip; complex -> flat (no df hip on sheds).
+    let ob = t_in("shed-1", "chicago".clone())
+    ob.class = .Some("garage".clone())
+    ob.footprint_area = 40.0
+    ob.obb_fill = 0.70
+    assert typology.resolve(ob.clone()).roof_form == typology.RoofForm.Flat
+    // LowRiseApartment: flats, with a 15 % mansard roll on near-rect low walk-ups.
+    let man = 0u64
+    let k2 = 0u64
+    while k2 < 200u64 {
+        let id = "walk-${k2}"
+        let w = t_in(id, "chicago".clone())
+        w.class = .Some("apartments".clone())
+        w.footprint_area = 320.0
+        w.obb_fill = 0.97
+        w.height_m = .Some(9.0)
+        let rf = typology.resolve(w.clone()).roof_form
+        if rf == typology.RoofForm.Mansard {
+            man += 1u64
+            assert t_close(typology.resolve(w.clone()).roof_pitch_deg, 65.0, 1e-9)
+        } else {
+            assert rf == typology.RoofForm.Flat
+        }
+        k2 += 1u64
+    }
+    assert man > 5u64 && man < 60u64
+    // Warehouse: flat or saw-tooth only when footprint >= 1500 m2.
+    let saw = 0u64
+    let k3 = 0u64
+    while k3 < 100u64 {
+        let id = "wh-${k3}"
+        let w = t_in(id, "chicago".clone())
+        w.class = .Some("warehouse".clone())
+        w.footprint_area = 5000.0
+        w.obb_fill = 0.99
+        w.height_m = .Some(8.0)
+        let rf = typology.resolve(w.clone()).roof_form
+        assert rf == typology.RoofForm.Flat || rf == typology.RoofForm.SawTooth
+        if rf == typology.RoofForm.SawTooth {
+            saw += 1u64
+            assert t_close(typology.resolve(w.clone()).roof_pitch_deg, 20.0, 1e-9)
+        }
+        k3 += 1u64
+    }
+    assert saw > 5u64 && saw < 50u64
+    let small_wh = t_in("wh-small", "chicago".clone())
+    small_wh.class = .Some("warehouse".clone())
+    small_wh.footprint_area = 900.0
+    small_wh.obb_fill = 0.99
+    assert typology.resolve(small_wh.clone()).roof_form == typology.RoofForm.Flat
+    // Tower and parking are flat.
+    let tw = t_in("tower-1", "chicago".clone())
+    tw.class = .Some("office".clone())
+    tw.height_m = .Some(150.0)
+    tw.footprint_area = 1500.0
+    assert typology.resolve(tw.clone()).archetype == typology.Archetype.GlassTower
+    assert typology.resolve(tw.clone()).roof_form == typology.RoofForm.Flat
+    assert typology.resolve(tw.clone()).roof_pitch_deg == 0.0
+    let pk = t_in("park-1", "chicago".clone())
+    pk.class = .Some("parking".clone())
+    assert typology.resolve(pk.clone()).roof_form == typology.RoofForm.Flat
+    // Small pitched civic: near-rect gable/hip; complex DfHip; large -> flat.
+    let cv = t_in("civic-1", "golden".clone())
+    cv.class = .Some("church".clone())
+    cv.footprint_area = 500.0
+    cv.obb_fill = 0.60
+    cv.height_m = .Some(10.0)
+    assert typology.resolve(cv.clone()).roof_form == typology.RoofForm.DfHip
+    cv.footprint_area = 3000.0
+    assert typology.resolve(cv.clone()).roof_form == typology.RoofForm.Flat
+    // Pitch table.
+    assert typology.roof_pitch_deg(typology.RoofForm.Gable) == 35.0
+    assert typology.roof_pitch_deg(typology.RoofForm.Hip) == 30.0
+    assert typology.roof_pitch_deg(typology.RoofForm.SawTooth) == 20.0
+    assert typology.roof_pitch_deg(typology.RoofForm.Mansard) == 65.0
+    assert typology.roof_pitch_deg(typology.RoofForm.DfHip) == 30.0
+    assert typology.roof_pitch_deg(typology.RoofForm.Flat) == 0.0
+}
+
+test "typology: style, material, setback and parts rules" {
+    // Chicago houses: brick 75 % / render 25 %; Golden: siding 55 % / render 45 %.
+    let chi_brick = 0u64
+    let chi_render = 0u64
+    let gol_siding = 0u64
+    let gol_render = 0u64
+    let k = 0u64
+    while k < 200u64 {
+        let id = "st-${k}"
+        let hc = t_in(id, "chicago".clone())
+        hc.class = .Some("house".clone())
+        hc.footprint_area = 120.0
+        hc.obb_fill = 1.0
+        hc.height_m = .Some(6.5)
+        let sc = typology.resolve(hc.clone()).style
+        assert sc == typology.Style.Brick || sc == typology.Style.Render
+        if sc == typology.Style.Brick {
+            chi_brick += 1u64
+        } else {
+            chi_render += 1u64
+        }
+        let hg = t_in(id, "golden".clone())
+        hg.class = .Some("house".clone())
+        hg.footprint_area = 120.0
+        hg.obb_fill = 1.0
+        hg.height_m = .Some(6.5)
+        let sg = typology.resolve(hg.clone()).style
+        assert sg == typology.Style.Siding || sg == typology.Style.Render
+        if sg == typology.Style.Siding {
+            gol_siding += 1u64
+        } else {
+            gol_render += 1u64
+        }
+        k += 1u64
+    }
+    assert chi_brick > 110u64 && chi_render > 20u64 && chi_brick + chi_render == 200u64
+    assert gol_siding > 70u64 && gol_render > 50u64 && gol_siding + gol_render == 200u64
+    // Fixed style/material mappings: tower glass, midrise grid->stone, warehouse->metal, civic->stone, siding->siding.
+    assert typology.material_of(typology.Style.Brick) == typology.Material.Brick
+    assert typology.material_of(typology.Style.Render) == typology.Material.Render
+    assert typology.material_of(typology.Style.Glass) == typology.Material.Glass
+    assert typology.material_of(typology.Style.Grid) == typology.Material.Stone
+    assert typology.material_of(typology.Style.Warehouse) == typology.Material.Metal
+    assert typology.material_of(typology.Style.Civic) == typology.Material.Stone
+    assert typology.material_of(typology.Style.Siding) == typology.Material.Siding
+    let mid = t_in("mid-1", "chicago".clone())
+    mid.class = .Some("office".clone())
+    mid.height_m = .Some(18.0)
+    mid.footprint_area = 700.0
+    let sm = typology.resolve(mid.clone())
+    assert sm.archetype == typology.Archetype.MidRiseOffice && sm.style == typology.Style.Grid && sm.material == typology.Material.Stone
+    let wh = t_in("wh-1", "chicago".clone())
+    wh.class = .Some("warehouse".clone())
+    wh.height_m = .Some(8.0)
+    wh.footprint_area = 5000.0
+    let sw = typology.resolve(wh.clone())
+    assert sw.archetype == typology.Archetype.WarehouseShed && sw.style == typology.Style.Warehouse && sw.material == typology.Material.Metal
+    assert t_close(sw.setback_m, 3.0, 1e-9)
+    let cv = t_in("civic-1", "golden".clone())
+    cv.class = .Some("university".clone())
+    let scv = typology.resolve(cv.clone())
+    assert scv.style == typology.Style.Civic && scv.material == typology.Material.Stone
+    let tw = t_in("tower-1", "chicago".clone())
+    tw.class = .Some("office".clone())
+    tw.height_m = .Some(150.0)
+    tw.footprint_area = 1500.0
+    let stw = typology.resolve(tw.clone())
+    assert stw.style == typology.Style.Glass && stw.material == typology.Material.Glass
+    assert t_close(stw.setback_m, 0.5, 1e-9)
+    // Setbacks: house 4-6 m; commercial 0.5-1.5 m; warehouse 3 m; garage 1 m; parking 0.5 m.
+    let k4 = 0u64
+    while k4 < 60u64 {
+        let h = t_in("sb-${k4}", "chicago".clone())
+        h.class = .Some("house".clone())
+        h.footprint_area = 120.0
+        h.obb_fill = 1.0
+        h.height_m = .Some(6.5)
+        let ss = typology.resolve(h.clone()).setback_m
+        assert ss >= 4.0 && ss <= 6.0
+        let mo = t_in("sbo-${k4}", "chicago".clone())
+        mo.class = .Some("office".clone())
+        mo.height_m = .Some(20.0)
+        mo.footprint_area = 800.0
+        let so = typology.resolve(mo.clone()).setback_m
+        assert so >= 0.5 && so <= 1.5
+        k4 += 1u64
+    }
+    // Parts: tower + podium where has_parts / big base; midrise podium with min_height.
+    tw.has_parts = true
+    let pt = typology.resolve(tw.clone())
+    assert pt.parts.tower && pt.parts.podium && !pt.parts.garage
+    let tsmall = t_in("tower-2", "chicago".clone())
+    tsmall.class = .Some("office".clone())
+    tsmall.height_m = .Some(60.0)
+    tsmall.footprint_area = 800.0
+    let psmall = typology.resolve(tsmall.clone())
+    assert psmall.parts.tower && !psmall.parts.podium
+    mid.min_height_m = .Some(5.0)
+    assert typology.resolve(mid.clone()).parts.podium
+    mid.min_height_m = .None
+    assert !typology.resolve(mid.clone()).parts.podium
+    // House parts are deterministic priors (porch ~60 %, garage 25 % at area >= 110, rear ~20 %).
+    let porch = 0u64
+    let garage = 0u64
+    let rear = 0u64
+    let k5 = 0u64
+    while k5 < 400u64 {
+        let h = t_in("hp-${k5}", "chicago".clone())
+        h.class = .Some("house".clone())
+        h.footprint_area = 150.0
+        h.obb_fill = 1.0
+        h.height_m = .Some(7.0)
+        let pp = typology.resolve(h.clone()).parts
+        if pp.porch { porch += 1u64 }
+        if pp.garage { garage += 1u64 }
+        if pp.rear_extension { rear += 1u64 }
+        assert !pp.tower && !pp.podium
+        k5 += 1u64
+    }
+    assert porch > 200u64 && porch < 280u64
+    assert garage > 60u64 && garage < 140u64
+    assert rear > 50u64 && rear < 110u64
+    // Small houses (< 110 m2) never get the attached-garage flag.
+    let hs = t_in("hp-small", "chicago".clone())
+    hs.class = .Some("house".clone())
+    hs.footprint_area = 80.0
+    hs.obb_fill = 1.0
+    hs.height_m = .Some(7.0)
+    assert !typology.resolve(hs.clone()).parts.garage
+}
+
+test "typology: provenance mask and from_data definition" {
+    let x = t_in("mask-1", "chicago".clone())
+    assert typology.sources_mask(x.clone()) == 0u32
+    assert !typology.resolve(x.clone()).from_data
+    assert typology.resolve(x.clone()).sources_mask == 0u32
+    // landuse alone counts as explicit location data (AC lists landuse context).
+    x.landuse = .Some("industrial".clone())
+    assert (typology.sources_mask(x.clone()) & typology.SRC_LANDUSE) != 0u32
+    assert typology.resolve(x.clone()).from_data
+    // A bare osm_building "yes" is NOT explicit.
+    let y = t_in("mask-2", "chicago".clone())
+    y.osm_building = .Some("yes".clone())
+    assert typology.sources_mask(y.clone()) == 0u32 && !typology.resolve(y.clone()).from_data
+    y.osm_building = .Some("warehouse".clone())
+    assert (typology.sources_mask(y.clone()) & typology.SRC_OSM_BUILDING) != 0u32
+    assert typology.resolve(y.clone()).from_data
+    // storeys_context and has_parts are prior/part bits, not explicit data.
+    let z = t_in("mask-3", "chicago".clone())
+    z.storeys_context = .Some(3u32)
+    z.has_parts = true
+    assert (typology.sources_mask(z.clone()) & typology.SRC_CONTEXT) != 0u32
+    assert (typology.sources_mask(z.clone()) & typology.SRC_PARTS) != 0u32
+    assert (typology.sources_mask(z.clone()) & typology.SRC_EXPLICIT_MASK) == 0u32
+    assert !typology.resolve(z.clone()).from_data
+    // Every explicit bit maps.
+    let w = t_in("mask-4", "chicago".clone())
+    w.class = .Some("office".clone())
+    w.subtype = .Some("commercial".clone())
+    w.levels = .Some(4u32)
+    w.num_floors = .Some(5u32)
+    w.height_m = .Some(15.3)
+    w.roof_shape = .Some("flat".clone())
+    w.landuse = .Some("commercial".clone())
+    let m = typology.sources_mask(w.clone())
+    assert m == (typology.SRC_CLASS | typology.SRC_SUBTYPE | typology.SRC_LEVELS | typology.SRC_FLOORS | typology.SRC_HEIGHT | typology.SRC_ROOF | typology.SRC_LANDUSE)
+    assert typology.resolve(w.clone()).from_data
+    // from_data_fraction over a mixed slice.
+    let a = t_in("mx-1", "chicago".clone())
+    a.class = .Some("house".clone())
+    let b = t_in("mx-2", "chicago".clone())
+    assert t_close(typology.from_data_fraction([a.clone(), b.clone()]), 0.5, 1e-12)
+    assert typology.from_data_fraction(Vec.with_capacity<typology.TypologyInput>(0u64).view_of()) == 0.0
+}
+
+test "typology: four real bundles resolve (counts, from_data share, histograms pinned)" {
+    provide { std.sys.Host } {
+        let sites: [str; 4] = ["chicago", "chicago_res", "chicago_ind", "golden"]
+        let regions: [str; 4] = ["chicago", "chicago", "chicago", "golden"]
+        let ns: [u64; 4] = [192u64, 493u64, 70u64, 233u64]
+        let fds: [u64; 4] = [189u64, 491u64, 70u64, 227u64]
+        let k = 0u64
+        while k < 4u64 {
+            let name = "${sites[k]}/buildings.json"
+            let path = std.path.join("tests/fixtures/loc".clone(), name)
+            let text = std.sys.Fs.read_text(path.clone())?
+            let xs = typology.parse_buildings_json(text.clone(), regions[k].clone())?
+            assert xs.len() == ns[k]
+            let s = typology.sample_bundle_summary(xs.view_of())
+            assert s.n == ns[k] && s.from_data_count == fds[k]
+            assert t_close(s.from_data_fraction, fds[k].to_f64() / ns[k].to_f64(), 1e-12)
+            // AC: >= 70 % of buildings from explicit location data (measured 97–100 %).
+            assert s.from_data_fraction >= 0.70
+            let total = 0u64
+            for i in 0u64..10u64 {
+                total += s.archetype_hist[i]
+            }
+            assert total == ns[k]
+            let rtotal = 0u64
+            for i in 0u64..6u64 {
+                rtotal += s.roof_hist[i]
+            }
+            assert rtotal == ns[k]
+            let stotal = 0u64
+            for i in 0u64..7u64 {
+                stotal += s.style_hist[i]
+            }
+            assert stotal == ns[k]
+            // Unknown is never the answer on real data.
+            assert s.archetype_hist[9] == 0u64
+            k += 1u64
+        }
+        // ---- chicago (Loop): office/tower/apartments + civic + outbuildings/parking.
+        let tc = std.sys.Fs.read_text("tests/fixtures/loc/chicago/buildings.json".clone())?
+        let xc = typology.parse_buildings_json(tc.clone(), "chicago".clone())?
+        let sc = typology.sample_bundle_summary(xc.view_of())
+        assert sc.archetype_hist[4] == 46u64   // glass towers
+        assert sc.archetype_hist[3] == 58u64   // mid-rise office/commercial
+        assert sc.archetype_hist[2] == 3u64    // low-rise apartment
+        assert sc.archetype_hist[6] == 34u64   // civic (university, shelter, government, station…)
+        assert sc.archetype_hist[7] == 43u64   // outbuilding/garage (roof, kiosk, booth…)
+        assert sc.archetype_hist[8] == 5u64    // parking
+        assert sc.roof_hist[0] == 137u64 && sc.roof_hist[1] == 30u64 && sc.roof_hist[2] == 21u64 && sc.roof_hist[5] == 4u64
+        assert sc.style_hist[2] == 46u64 && sc.style_hist[3] == 58u64 && sc.style_hist[5] == 34u64
+        // Tower parts: podium + tower for the has_parts towers.
+        let towers_podium = 0u64
+        for x in xc {
+            if x.class == .Some("office".clone()) && x.has_parts {
+                let sp = typology.resolve(x.clone())
+                if sp.archetype == typology.Archetype.GlassTower && sp.parts.tower && sp.parts.podium {
+                    towers_podium += 1u64
+                }
+            }
+        }
+        assert towers_podium >= 1u64
+        // ---- chicago_res: mostly houses/low-rise, >= 95 % <= 3 storeys, gable/hip/DF hip.
+        let tr = std.sys.Fs.read_text("tests/fixtures/loc/chicago_res/buildings.json".clone())?
+        let xr = typology.parse_buildings_json(tr.clone(), "chicago".clone())?
+        let sr = typology.sample_bundle_summary(xr.view_of())
+        assert sr.archetype_hist[0] == 290u64  // detached house
+        assert sr.archetype_hist[2] == 119u64  // low-rise apartment
+        assert sr.archetype_hist[1] == 3u64    // semi/terrace
+        assert sr.archetype_hist[4] == 1u64    // one promoted tower
+        assert sr.roof_hist[1] == 153u64 && sr.roof_hist[2] == 109u64
+        assert sr.roof_hist[5] == 48u64        // complex footprints -> DfHip
+        assert sr.roof_hist[4] == 7u64         // walk-up mansards
+        assert sr.style_hist[0] == 311u64 && sr.style_hist[1] == 114u64
+        let low_share = 0u64
+        let gable_hip = 0u64
+        let near_rect = 0u64
+        for x in xr {
+            let sp = typology.resolve(x.clone())
+            if sp.storeys <= 3u32 {
+                low_share += 1u64
+            }
+            if x.obb_fill >= typology.NEAR_RECT_FILL {
+                near_rect += 1u64
+                if sp.roof_form == typology.RoofForm.Gable || sp.roof_form == typology.RoofForm.Hip {
+                    gable_hip += 1u64
+                }
+            }
+        }
+        assert low_share.to_f64() / 493.0 >= 0.95
+        assert near_rect >= 350u64 && gable_hip.to_f64() / near_rect.to_f64() >= 0.60
+        // ---- chicago_ind (re-centred): warehouse/shed >= 60 % of footprint area.
+        let ti = std.sys.Fs.read_text("tests/fixtures/loc/chicago_ind/buildings.json".clone())?
+        let xi = typology.parse_buildings_json(ti.clone(), "chicago".clone())?
+        let si = typology.sample_bundle_summary(xi.view_of())
+        assert si.archetype_hist[5] == 23u64   // warehouse/shed
+        assert si.archetype_hist[7] == 18u64   // outbuildings (shed/service small)
+        assert si.archetype_hist[0] == 28u64   // residential fringe houses
+        assert si.roof_hist[3] == 3u64         // saw-tooth sheds
+        assert si.roof_hist[5] == 4u64         // DF hip houses
+        assert si.style_hist[4] == 23u64       // warehouse style
+        let area_all = 0.0
+        let area_ws = 0.0
+        for x in xi {
+            let sp = typology.resolve(x.clone())
+            area_all += x.footprint_area
+            if sp.archetype == typology.Archetype.WarehouseShed || sp.archetype == typology.Archetype.OutbuildingGarage {
+                area_ws += x.footprint_area
+            }
+        }
+        assert area_ws / area_all >= 0.60
+        // ---- golden: houses/low-rise + mid-rise commercial + university/civic; siding prior.
+        let tg = std.sys.Fs.read_text("tests/fixtures/loc/golden/buildings.json".clone())?
+        let xg = typology.parse_buildings_json(tg.clone(), "golden".clone())?
+        let sg = typology.sample_bundle_summary(xg.view_of())
+        assert sg.archetype_hist[0] == 95u64   // detached house
+        assert sg.archetype_hist[2] == 16u64   // low-rise apartment
+        assert sg.archetype_hist[3] == 93u64   // mid-rise (commercial landuse)
+        assert sg.archetype_hist[6] == 11u64   // civic (university, church…)
+        assert sg.archetype_hist[7] == 13u64   // outbuildings (shed, barn, cabin…)
+        assert sg.archetype_hist[8] == 3u64    // parking
+        assert sg.roof_hist[0] == 115u64 && sg.roof_hist[1] == 55u64 && sg.roof_hist[2] == 37u64 && sg.roof_hist[5] == 25u64
+        assert sg.style_hist[6] == 63u64 && sg.style_hist[1] == 57u64 && sg.style_hist[0] == 8u64
+    }
+}
+
+test "typology: parse_buildings_json field mapping + determinism" {
+    provide { std.sys.Host } {
+        // Golden first building: untyped yes, no height/floors, residential landuse.
+        let tg = std.sys.Fs.read_text("tests/fixtures/loc/golden/buildings.json".clone())?
+        let g = typology.parse_buildings_json(tg.clone(), "golden".clone())?
+        let g0 = g[0u64]
+        assert g0.id == "0091e7fa-b076-4b1e-99d3-c5f629322f6e"
+        assert g0.class == .None && g0.subtype == .None
+        assert g0.osm_building == .Some("yes".clone())
+        assert g0.num_floors == .None && g0.levels == .None && g0.height_m == .None
+        assert g0.landuse == .Some("residential".clone())
+        assert g0.footprint_area > 10.0 && g0.footprint_area < 500.0
+        assert g0.obb_fill > 0.0 && g0.obb_fill <= 1.0000001
+        assert g0.region_name == "golden"
+        assert !g0.has_parts && g0.storeys_context == .None
+        let sp0 = typology.resolve(g0.clone())
+        assert sp0.archetype == typology.Archetype.DetachedHouse && sp0.storeys == 2u32
+        assert sp0.from_data
+        // Chicago first building: Overture levels -> num_floors, OSM levels -> levels, height present.
+        let tcn = std.sys.Fs.read_text("tests/fixtures/loc/chicago/buildings.json".clone())?
+        let c = typology.parse_buildings_json(tcn.clone(), "chicago".clone())?
+        let c0 = c[0u64]
+        assert c0.id == "00634166-04e7-4e75-bece-2df097fbd7e4"
+        assert c0.class == .Some("commercial".clone()) && c0.subtype == .Some("commercial".clone())
+        assert c0.num_floors == .Some(5u32) && c0.levels == .Some(5u32)
+        assert c0.height_m == .Some(15.3)
+        assert c0.landuse == .Some("commercial".clone())
+        assert c0.osm_building == .Some("commercial".clone())
+        assert c0.footprint_area > 100.0 && c0.footprint_area < 5000.0
+        // A has_parts building keeps the flag; Loop part rows make towers/podiums.
+        let parts_true = 0u64
+        for x in c {
+            if x.has_parts {
+                parts_true += 1u64
+            }
+        }
+        assert parts_true == 8u64
+        // Determinism: parse twice + resolve twice give equal results.
+        let c2 = typology.parse_buildings_json(tcn.clone(), "chicago".clone())?
+        assert c2.len() == c.len()
+        assert c2[0u64] == c[0u64] && c2[188u64] == c[188u64]
+        let r1 = typology.resolve(c[0u64].clone())
+        let r2 = typology.resolve(c[0u64].clone())
+        assert r1 == r2
+        assert r1.sources_mask == r2.sources_mask && r1.from_data == r2.from_data
+        let s1 = typology.sample_bundle_summary(c.view_of())
+        let s2 = typology.sample_bundle_summary(c2.view_of())
+        assert s1 == s2
+        // Same id + fields but a different region only moves the style prior (deterministic).
+        let ri = typology.resolve(c[0u64].clone())
+        assert ri.style == typology.Style.Grid
+    }
+}

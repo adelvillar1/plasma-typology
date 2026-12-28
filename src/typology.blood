@@ -1,0 +1,1406 @@
+/// typology v0.1.0 — pure, deterministic building-typology resolver.
+///
+/// Turns one building's measured location-data fields (Overture Maps
+/// `class`/`subtype`/`height`/`num_floors`/`roof_shape`/`has_parts` + linked
+/// OSM tags + containing `landuse` + footprint geometry) into a compact
+/// `TypologySpec` (archetype, storeys, height, roof form, pitch, setback,
+/// style, material, parts, data-vs-prior provenance). Rule/table code only:
+/// no LLM, no RNG state, no geometry generation, no renderer vocabulary.
+///
+/// Namespace `typology` (single file). Dependencies: `geom` (rect bounds),
+/// `geodesy` (lat/lon metres-per-degree for the local frame helper).
+namespace typology
+
+/// Library version.
+pub const VERSION: str = "0.1.0"
+
+/// Library version accessor (`_smoke` pins it).
+pub fn version() -> str { VERSION }
+
+/// Storey height used when a height has to be inferred (metres).
+pub const FLOOR_H_M: f64 = 3.1
+
+/// Height at or above which an office / apartment building is a glass tower.
+pub const TOWER_MIN_HEIGHT_M: f64 = 45.0
+
+/// Footprint fill (ring area / OBB area) at or above which a footprint counts
+/// as near-rectangular and gets the OBB gable/hip roof path (spike 0b/0b.1);
+/// below it, pitched roofs use the distance-field hip (`RoofForm.DfHip`).
+pub const NEAR_RECT_FILL: f64 = 0.90
+
+// ------------------------------------------------------------------ enums --
+
+/// Nine facade/flora building archetypes plus `Unknown` (plan D4).
+@derive(Copy, Eq)
+pub enum Archetype {
+    DetachedHouse
+    SemiTerrace
+    LowRiseApartment
+    MidRiseOffice
+    GlassTower
+    WarehouseShed
+    Civic
+    OutbuildingGarage
+    Parking
+    Unknown
+}
+
+/// Roof conventions (plan A3 + spike 0b.1 roof policy). `DfHip` is the
+/// distance-field hip for complex footprints (fill < 0.90).
+@derive(Copy, Eq)
+pub enum RoofForm {
+    Flat
+    Gable
+    Hip
+    SawTooth
+    Mansard
+    DfHip
+}
+
+/// Facade style family (facade v0.6.0 style names; `siding` is the residential
+/// cladding style).
+@derive(Copy, Eq)
+pub enum Style {
+    Brick
+    Render
+    Glass
+    Grid
+    Warehouse
+    Civic
+    Siding
+}
+
+/// Surface material family for the walls.
+@derive(Copy, Eq)
+pub enum Material {
+    Brick
+    Render
+    Glass
+    Stone
+    Metal
+    Wood
+    Siding
+}
+
+/// Count of `Archetype` members (histogram length).
+pub const ARCHETYPE_COUNT: u64 = 10u64
+/// Count of `RoofForm` members (histogram length).
+pub const ROOF_COUNT: u64 = 6u64
+/// Count of `Style` members (histogram length).
+pub const STYLE_COUNT: u64 = 7u64
+
+/// Archetype name (`"detached_house"`, …).
+pub fn archetype_name(a: Archetype) -> str {
+    match a {
+        Archetype.DetachedHouse => "detached_house",
+        Archetype.SemiTerrace => "semi_terrace",
+        Archetype.LowRiseApartment => "low_rise_apartment",
+        Archetype.MidRiseOffice => "mid_rise_office",
+        Archetype.GlassTower => "glass_tower",
+        Archetype.WarehouseShed => "warehouse_shed",
+        Archetype.Civic => "civic",
+        Archetype.OutbuildingGarage => "outbuilding_garage",
+        Archetype.Parking => "parking",
+        Archetype.Unknown => "unknown"
+    }
+}
+
+/// Histogram index of an archetype (0..9).
+pub fn archetype_index(a: Archetype) -> u64 {
+    match a {
+        Archetype.DetachedHouse => 0u64,
+        Archetype.SemiTerrace => 1u64,
+        Archetype.LowRiseApartment => 2u64,
+        Archetype.MidRiseOffice => 3u64,
+        Archetype.GlassTower => 4u64,
+        Archetype.WarehouseShed => 5u64,
+        Archetype.Civic => 6u64,
+        Archetype.OutbuildingGarage => 7u64,
+        Archetype.Parking => 8u64,
+        Archetype.Unknown => 9u64
+    }
+}
+
+/// Roof form name (`"flat"`, `"gable"`, `"hip"`, `"saw_tooth"`, `"mansard"`, `"df_hip"`).
+pub fn roof_name(r: RoofForm) -> str {
+    match r {
+        RoofForm.Flat => "flat",
+        RoofForm.Gable => "gable",
+        RoofForm.Hip => "hip",
+        RoofForm.SawTooth => "saw_tooth",
+        RoofForm.Mansard => "mansard",
+        RoofForm.DfHip => "df_hip"
+    }
+}
+
+/// Histogram index of a roof form (0..5).
+pub fn roof_index(r: RoofForm) -> u64 {
+    match r {
+        RoofForm.Flat => 0u64,
+        RoofForm.Gable => 1u64,
+        RoofForm.Hip => 2u64,
+        RoofForm.SawTooth => 3u64,
+        RoofForm.Mansard => 4u64,
+        RoofForm.DfHip => 5u64
+    }
+}
+
+/// Style name (`"brick"`, `"render"`, `"glass"`, `"grid"`, `"warehouse"`, `"civic"`, `"siding"`).
+pub fn style_name(s: Style) -> str {
+    match s {
+        Style.Brick => "brick",
+        Style.Render => "render",
+        Style.Glass => "glass",
+        Style.Grid => "grid",
+        Style.Warehouse => "warehouse",
+        Style.Civic => "civic",
+        Style.Siding => "siding"
+    }
+}
+
+/// Style histogram index (0..6).
+pub fn style_index(s: Style) -> u64 {
+    match s {
+        Style.Brick => 0u64,
+        Style.Render => 1u64,
+        Style.Glass => 2u64,
+        Style.Grid => 3u64,
+        Style.Warehouse => 4u64,
+        Style.Civic => 5u64,
+        Style.Siding => 6u64
+    }
+}
+
+/// Material name (`"brick"`, `"render"`, `"glass"`, `"stone"`, `"metal"`, `"wood"`, `"siding"`).
+pub fn material_name(m: Material) -> str {
+    match m {
+        Material.Brick => "brick",
+        Material.Render => "render",
+        Material.Glass => "glass",
+        Material.Stone => "stone",
+        Material.Metal => "metal",
+        Material.Wood => "wood",
+        Material.Siding => "siding"
+    }
+}
+
+// ------------------------------------------------------------ provenance --
+
+/// Provenance mask bits: which input fields were explicit location data
+/// (used for the spec) and which were prior/derived.
+pub const SRC_CLASS: u32 = 1u32
+pub const SRC_SUBTYPE: u32 = 2u32
+pub const SRC_OSM_BUILDING: u32 = 4u32
+pub const SRC_LEVELS: u32 = 8u32
+pub const SRC_HEIGHT: u32 = 16u32
+pub const SRC_FLOORS: u32 = 32u32
+pub const SRC_ROOF: u32 = 64u32
+pub const SRC_LANDUSE: u32 = 128u32
+pub const SRC_PARTS: u32 = 256u32
+pub const SRC_CONTEXT: u32 = 512u32
+/// The explicit-location-data bits: class, subtype, a specific OSM `building`
+/// tag (not `yes`), levels, height, num_floors, roof_shape, landuse. `from_data`
+/// is `(sources_mask & SRC_EXPLICIT_MASK) != 0` — a building counts as
+/// data-resolved when at least one of these fields was present and non-empty.
+pub const SRC_EXPLICIT_MASK: u32 = 255u32
+
+/// Parts flags. `tower`/`podium` come from `has_parts`/`min_height` (Overture
+/// `building_part` rows) or a tower's own base rule; `garage`, `porch`,
+/// `rear_extension` are deterministic hash priors for house archetypes.
+@derive(Copy, Eq)
+pub struct TypologyParts {
+    pub tower: bool
+    pub podium: bool
+    pub garage: bool
+    pub porch: bool
+    pub rear_extension: bool
+}
+
+/// No parts.
+pub fn TypologyParts.none() -> TypologyParts {
+    TypologyParts { tower: false, podium: false, garage: false, porch: false, rear_extension: false }
+}
+
+// ---------------------------------------------------------------- inputs --
+
+/// One building's typology inputs. `class`/`subtype` are Overture Maps
+/// classes; `osm_building` is the linked OSM `building=*` tag; `levels` is OSM
+/// `building:levels`; `num_floors` is Overture `num_floors`; `height_m` is
+/// Overture `height` (or OSM `height`); `roof_shape` is an explicit
+/// `roof:shape`/`roof_shape`; `landuse` is the containing OSM landuse tag;
+/// `footprint_area` (m²) and `obb_fill` (ring area / min-area OBB area, 0..1)
+/// come from `ring_area` / `rect_fill`; `storeys_context` is an optional
+/// caller block-context storey count (used only when nothing else gives
+/// storeys); `has_parts`/`min_height_m` are Overture part signals; `region_name` is
+/// the regional prior key (`"chicago"` | `"golden"` | anything else generic);
+/// `id` seeds the deterministic variety hashes (gable/hip 60/40, setback,
+/// porch/garage flags) — pass the building id.
+@derive(Eq)
+pub struct TypologyInput {
+    pub id: str
+    pub class: Option<str>
+    pub subtype: Option<str>
+    pub osm_building: Option<str>
+    pub levels: Option<u32>
+    pub height_m: Option<f64>
+    pub num_floors: Option<u32>
+    pub roof_shape: Option<str>
+    pub landuse: Option<str>
+    pub footprint_area: f64
+    pub obb_fill: f64
+    pub storeys_context: Option<u32>
+    pub has_parts: bool
+    pub min_height_m: Option<f64>
+    pub region_name: str
+}
+
+/// All-absent input (prior-only building; area 0, fill 0, no tags). Useful as
+/// a starting point in tests: override the fields you have.
+pub fn TypologyInput.empty(id: str) -> TypologyInput {
+    TypologyInput {
+        id: id.clone(),
+        class: .None,
+        subtype: .None,
+        osm_building: .None,
+        levels: .None,
+        height_m: .None,
+        num_floors: .None,
+        roof_shape: .None,
+        landuse: .None,
+        footprint_area: 0.0,
+        obb_fill: 0.0,
+        storeys_context: .None,
+        has_parts: false,
+        min_height_m: .None,
+        region_name: ""
+    }
+}
+
+/// The resolved typology of one building.
+@derive(Eq)
+pub struct TypologySpec {
+    pub archetype: Archetype
+    pub storeys: u32
+    pub height_m: f64
+    pub roof_form: RoofForm
+    pub roof_pitch_deg: f64
+    pub setback_m: f64
+    pub style: Style
+    pub material: Material
+    pub parts: TypologyParts
+    pub from_data: bool
+    pub sources_mask: u32
+}
+
+// ------------------------------------------------------- hashing / variety --
+
+/// SplitMix-style 64-bit mixer of three words (wrapping arithmetic, no state).
+pub fn hash_u64(a: u64, b: u64, c: u64) -> u64 {
+    let x = a.wrapping_mul(0x9E3779B97F4A7C15u64)
+        ^ b.wrapping_mul(0xC2B2AE3D27D4EB4Fu64)
+        ^ c.wrapping_mul(0x165667B19E3779F9u64)
+    let x1 = (x ^ (x >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let x2 = (x1 ^ (x1 >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    x2 ^ (x2 >> 31u64)
+}
+
+/// FNV-1a 64-bit hash of a string, finalised with `hash_u64`. Deterministic
+/// across runs and machines (no RNG state; the same id always gives the same
+/// variety draws).
+pub fn hash_str(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let h = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < b.len() {
+        h = (h ^ b[i].to_u64()).wrapping_mul(0x100000001b3u64)
+        i += 1u64
+    }
+    hash_u64(h, 0x9E3779B97F4A7C15u64, 0u64)
+}
+
+/// `hash_u64(seed, salt, 0) % 100` — a deterministic 0..99 draw.
+pub fn pct(seed: u64, salt: u64) -> u64 {
+    hash_u64(seed, salt, 0u64) % 100u64
+}
+
+// ---------------------------------------------------------- footprint math --
+
+/// A footprint vertex in local metres (x east, z south).
+@derive(Copy, Eq)
+pub struct FootPt {
+    pub x: f64
+    pub z: f64
+}
+
+/// Footprint point constructor.
+pub fn FootPt.new(x: f64, z: f64) -> FootPt { FootPt { x: x, z: z } }
+
+/// Axial-aligned bounds of a ring (`geom.Rect`; x/z mapped to x/y).
+pub fn ring_bounds(ring: [FootPt]) -> geom.Rect {
+    if ring.len() == 0u64 {
+        return geom.Rect.new(0.0, 0.0, 0.0, 0.0)
+    }
+    let min_x = ring[0u64].x
+    let max_x = ring[0u64].x
+    let min_z = ring[0u64].z
+    let max_z = ring[0u64].z
+    for p in ring {
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.z < min_z { min_z = p.z }
+        if p.z > max_z { max_z = p.z }
+    }
+    geom.Rect.new(min_x, min_z, max_x - min_x, max_z - min_z)
+}
+
+/// Shoelace area of a footprint ring (absolute value, m²).
+pub fn ring_area(ring: [FootPt]) -> f64 {
+    let n = ring.len()
+    if n < 3u64 {
+        return 0.0
+    }
+    let s = 0.0
+    let i = 0u64
+    while i < n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        s += a.x * b.z - b.x * a.z
+        i += 1u64
+    }
+    std.f64.abs(s) * 0.5
+}
+
+/// Signed shoelace area (positive for CCW in the x-right / z-up plane).
+pub fn ring_signed_area(ring: [FootPt]) -> f64 {
+    let n = ring.len()
+    if n < 3u64 {
+        return 0.0
+    }
+    let s = 0.0
+    let i = 0u64
+    while i < n {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % n]
+        s += a.x * b.z - b.x * a.z
+        i += 1u64
+    }
+    s * 0.5
+}
+
+/// Perimeter of a footprint ring (m).
+pub fn ring_perimeter(ring: [FootPt]) -> f64 {
+    let n = ring.len()
+    if n < 2u64 {
+        return 0.0
+    }
+    let s = 0.0
+    let i = 0u64
+    while i < n {
+        s += std.f64.hypot(ring[i].x - ring[(i + 1u64) % n].x, ring[i].z - ring[(i + 1u64) % n].z)
+        i += 1u64
+    }
+    s
+}
+
+/// Minimum-area oriented bounding box of a ring (brute force over the convex
+/// hull's edges — the same rule spike 0b used for its `fill` statistic).
+/// `w >= h`, `angle` = direction of the `w` axis (radians, atan2(z, x)).
+@derive(Copy, Eq)
+pub struct FootObb {
+    pub cx: f64
+    pub cz: f64
+    pub w: f64
+    pub h: f64
+    pub angle: f64
+    pub area: f64
+}
+
+priv fn orient2(a: FootPt, b: FootPt, c: FootPt) -> f64 {
+    (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x)
+}
+
+priv fn sort_pts(pts: [FootPt]) -> Vec<FootPt> {
+    let v = Vec.with_capacity<FootPt>(pts.len())
+    let i = 0u64
+    while i < pts.len() {
+        v.push(pts[i])
+        i += 1u64
+    }
+    let k = 1u64
+    while k < v.len() {
+        let cur = v[k]
+        let j = k
+        while j > 0u64 {
+            let pr = v[j - 1u64]
+            let gt = pr.x > cur.x || (pr.x == cur.x && pr.z > cur.z)
+            if gt {
+                v[j] = pr
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        v[j] = cur
+        k += 1u64
+    }
+    v
+}
+
+/// Andrew monotone-chain convex hull (CCW, no closing duplicate).
+pub fn convex_hull(pts: [FootPt]) -> Vec<FootPt> {
+    let s = sort_pts(pts)
+    let n = s.len()
+    let out = Vec.with_capacity<FootPt>(n + 1u64)
+    if n < 3u64 {
+        let i = 0u64
+        while i < n {
+            out.push(s[i])
+            i += 1u64
+        }
+        return out
+    }
+    let i = 0u64
+    while i < n {
+        let p = s[i]
+        while out.len() >= 2u64 {
+            let a = out[out.len() - 2u64]
+            let b = out[out.len() - 1u64]
+            if orient2(a, b, p) <= 0.0 {
+                let _dp = out.pop() ?? FootPt.new(0.0, 0.0)
+            } else {
+                break
+            }
+        }
+        out.push(p)
+        i += 1u64
+    }
+    let lower_len = out.len() + 1u64
+    let j = n
+    while j > 0u64 {
+        j -= 1u64
+        let p = s[j]
+        while out.len() >= lower_len {
+            let a = out[out.len() - 2u64]
+            let b = out[out.len() - 1u64]
+            if orient2(a, b, p) <= 0.0 {
+                let _dp = out.pop() ?? FootPt.new(0.0, 0.0)
+            } else {
+                break
+            }
+        }
+        out.push(p)
+    }
+    let _dp = out.pop() ?? FootPt.new(0.0, 0.0)
+    out
+}
+
+/// Minimum-area oriented bounding box of a ring.
+pub fn obb_of(ring: [FootPt]) -> FootObb {
+    let hull = convex_hull(ring)
+    let n = hull.len()
+    if n < 3u64 {
+        return FootObb { cx: 0.0, cz: 0.0, w: 0.0, h: 0.0, angle: 0.0, area: 0.0 }
+    }
+    let best_cx = 0.0
+    let best_cz = 0.0
+    let best_w = 0.0
+    let best_h = 0.0
+    let best_ang = 0.0
+    let best_area = 1.0e30
+    let i = 0u64
+    while i < n {
+        let p0 = hull[i]
+        let p1 = hull[(i + 1u64) % n]
+        let dx = p1.x - p0.x
+        let dz = p1.z - p0.z
+        let l = std.f64.hypot(dx, dz)
+        if l > 1.0e-9 {
+            let ux = dx / l
+            let uz = dz / l
+            let vx = -uz
+            let vz = ux
+            let umin = 1.0e30
+            let umax = -1.0e30
+            let vmin = 1.0e30
+            let vmax = -1.0e30
+            let j = 0u64
+            while j < n {
+                let q = hull[j]
+                let uu = q.x * ux + q.z * uz
+                let vv = q.x * vx + q.z * vz
+                if uu < umin { umin = uu }
+                if uu > umax { umax = uu }
+                if vv < vmin { vmin = vv }
+                if vv > vmax { vmax = vv }
+                j += 1u64
+            }
+            let w0 = umax - umin
+            let h0 = vmax - vmin
+            let area = w0 * h0
+            if area < best_area - 1.0e-9 {
+                let cu = 0.5 * (umin + umax)
+                let cv = 0.5 * (vmin + vmax)
+                best_cx = cu * ux + cv * vx
+                best_cz = cu * uz + cv * vz
+                if w0 >= h0 {
+                    best_ang = std.f64.atan2(uz, ux)
+                    best_w = w0
+                    best_h = h0
+                } else {
+                    best_ang = std.f64.atan2(vz, vx)
+                    best_w = h0
+                    best_h = w0
+                }
+                best_area = area
+            }
+        }
+        i += 1u64
+    }
+    FootObb { cx: best_cx, cz: best_cz, w: best_w, h: best_h, angle: best_ang, area: best_area }
+}
+
+/// Footprint fill = ring area / OBB area in `[0, 1]` (1 = rectangle; used
+/// against `NEAR_RECT_FILL` = 0.90 for the roof policy). Returns 0 for a
+/// degenerate ring.
+pub fn rect_fill(ring: [FootPt]) -> f64 {
+    let o = obb_of(ring)
+    if o.area <= 1.0e-9 {
+        return 0.0
+    }
+    let f = ring_area(ring) / o.area
+    if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+}
+
+/// Footprint area in m² (`ring_area`).
+pub fn footprint_area(ring: [FootPt]) -> f64 { ring_area(ring) }
+
+/// Local-metre frame of a site centre (the `osmgeo` frame: x east, z south;
+/// `geodesy.metres_per_deg_lat` / `metres_per_deg_lon` at the centre's
+/// latitude). Use `Frame.project` to turn lat/lon into `FootPt` metres.
+@derive(Copy, Eq)
+pub struct Frame {
+    pub lat_deg: f64
+    pub lon_deg: f64
+    pub m_per_deg_lat: f64
+    pub m_per_deg_lon: f64
+}
+
+/// Frame centred on `(lat_deg, lon_deg)` (`geodesy.metres_per_deg_*`).
+pub fn frame_from_center(lat_deg: f64, lon_deg: f64) -> Frame {
+    Frame {
+        lat_deg: lat_deg,
+        lon_deg: lon_deg,
+        m_per_deg_lat: geodesy.metres_per_deg_lat(lat_deg),
+        m_per_deg_lon: geodesy.metres_per_deg_lon(lat_deg)
+    }
+}
+
+/// Frame origin as a `geodesy.LatLon`.
+pub fn frame_origin(f: Frame) -> geodesy.LatLon {
+    geodesy.LatLon.new(f.lat_deg, f.lon_deg)
+}
+
+/// Projects `(lat_deg, lon_deg)` into the frame's local metres.
+pub fn frame_project(f: Frame, lat_deg: f64, lon_deg: f64) -> FootPt {
+    FootPt {
+        x: (lon_deg - f.lon_deg) * f.m_per_deg_lon,
+        z: (f.lat_deg - lat_deg) * f.m_per_deg_lat
+    }
+}
+
+/// Storeys from a height in metres: `round(h / 3.1)`, at least 1, at most 200.
+/// NaN / non-positive heights give 1.
+pub fn stores_from_height(height_m: f64) -> u32 {
+    if height_m != height_m || height_m <= 0.0 {
+        return 1u32
+    }
+    let n = std.f64.round(height_m / FLOOR_H_M)
+    if n < 1.0 {
+        return 1u32
+    }
+    if n > 200.0 {
+        return 200u32
+    }
+    n.to_u32()
+}
+
+/// Height in metres for `storeys` full floors (`storeys * 3.1`); no roof
+/// allowance (the resolver adds the archetype's parapet/roof allowance on
+/// top when the height is inferred).
+pub fn height_from_storeys(storeys: u32) -> f64 {
+    storeys.to_f64() * FLOOR_H_M
+}
+
+// ------------------------------------------------------------ input probes --
+
+priv fn tag_is(v: Option<str>, want: str) -> bool {
+    if v is .Some(s) { s == want } else { false }
+}
+
+priv fn tag_in(v: Option<str>, set: [str]) -> bool {
+    if v is .Some(s) {
+        for w in set {
+            if s == w {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn clamp_storeys(v: u32) -> u32 {
+    if v < 1u32 { 1u32 } else if v > 200u32 { 200u32 } else { v }
+}
+
+/// Archetype prior storeys (used only when no explicit storey signal exists).
+pub fn archetype_prior_storeys(a: Archetype) -> u32 {
+    match a {
+        Archetype.DetachedHouse => 2u32,
+        Archetype.SemiTerrace => 2u32,
+        Archetype.LowRiseApartment => 3u32,
+        Archetype.MidRiseOffice => 4u32,
+        Archetype.GlassTower => 10u32,
+        Archetype.WarehouseShed => 1u32,
+        Archetype.Civic => 2u32,
+        Archetype.OutbuildingGarage => 1u32,
+        Archetype.Parking => 1u32,
+        Archetype.Unknown => 2u32
+    }
+}
+
+priv fn roof_allowance_m(a: Archetype) -> f64 {
+    match a {
+        Archetype.DetachedHouse => 2.5,
+        Archetype.SemiTerrace => 2.5,
+        Archetype.LowRiseApartment => 0.8,
+        Archetype.MidRiseOffice => 0.6,
+        Archetype.GlassTower => 1.2,
+        Archetype.WarehouseShed => 0.4,
+        Archetype.Civic => 1.2,
+        Archetype.OutbuildingGarage => 0.5,
+        Archetype.Parking => 0.2,
+        Archetype.Unknown => 0.8
+    }
+}
+
+// --------------------------------------------------------- tag -> archetype --
+
+priv fn commercial_group(tag: str) -> bool {
+    tag == "office" || tag == "commercial" || tag == "retail" || tag == "hotel"
+        || tag == "mixed_use" || tag == "supermarket" || tag == "bank" || tag == "mall"
+        || tag == "shop" || tag == "brewery" || tag == "cinema" || tag == "theatre"
+        || tag == "restaurant" || tag == "entertainment"
+}
+
+priv fn civic_group(tag: str) -> bool {
+    tag == "university" || tag == "school" || tag == "college" || tag == "kindergarten"
+        || tag == "church" || tag == "chapel" || tag == "civic" || tag == "public"
+        || tag == "government" || tag == "townhall" || tag == "hospital" || tag == "library"
+        || tag == "museum" || tag == "community_centre" || tag == "religious"
+        || tag == "place_of_worship" || tag == "train_station" || tag == "transportation"
+        || tag == "fire_station" || tag == "police" || tag == "post_office"
+        || tag == "sports_hall" || tag == "stadium" || tag == "shelter"
+        || tag == "courthouse" || tag == "prison" || tag == "military"
+}
+
+priv fn warehouse_group(tag: str) -> bool {
+    tag == "industrial" || tag == "warehouse" || tag == "storage" || tag == "factory"
+        || tag == "hangar" || tag == "manufacture" || tag == "works" || tag == "depot"
+}
+
+priv fn outbuilding_group(tag: str) -> bool {
+    tag == "garage" || tag == "garages" || tag == "carport" || tag == "roof"
+        || tag == "outbuilding" || tag == "barn" || tag == "cabin"
+        || tag == "farm_auxiliary" || tag == "shed" || tag == "hut"
+        || tag == "kiosk" || tag == "security_booth" || tag == "elevator"
+        || tag == "toilets" || tag == "storage_tank" || tag == "service"
+}
+
+/// Maps one tag (Overture `class`/`subtype` or an OSM `building=*` value) to
+/// an archetype group. `.None` when the tag is not recognised (callers fall
+/// through to the next source: subtype → OSM tag → landuse + height band).
+pub fn map_tag(tag: str, storeys: u32, area_m2: f64, height_m: f64) -> Option<Archetype> {
+    if commercial_group(tag) {
+        if height_m >= TOWER_MIN_HEIGHT_M || storeys >= 13u32 {
+            return .Some(Archetype.GlassTower)
+        }
+        return .Some(Archetype.MidRiseOffice)
+    }
+    if civic_group(tag) {
+        return .Some(Archetype.Civic)
+    }
+    if warehouse_group(tag) {
+        return .Some(Archetype.WarehouseShed)
+    }
+    if tag == "terrace" || tag == "semidetached_house" || tag == "semidetached" || tag == "semi" {
+        return .Some(Archetype.SemiTerrace)
+    }
+    if tag == "house" || tag == "detached" || tag == "bungalow" || tag == "villa"
+        || tag == "farm" || tag == "residential_hall" {
+        return .Some(Archetype.DetachedHouse)
+    }
+    if tag == "apartments" || tag == "dormitory" || tag == "barracks" || tag == "block" {
+        if height_m >= TOWER_MIN_HEIGHT_M || storeys >= 13u32 {
+            return .Some(Archetype.GlassTower)
+        }
+        return .Some(Archetype.LowRiseApartment)
+    }
+    if tag == "residential" || tag == "dwelling" || tag == "building" {
+        if area_m2 <= 280.0 && storeys <= 2u32 {
+            return .Some(Archetype.DetachedHouse)
+        }
+        if height_m >= TOWER_MIN_HEIGHT_M || storeys >= 13u32 {
+            return .Some(Archetype.GlassTower)
+        }
+        return .Some(Archetype.LowRiseApartment)
+    }
+    if tag == "parking" || tag == "parking_entrance" || tag == "garages" || tag == "carports" {
+        return .Some(Archetype.Parking)
+    }
+    if outbuilding_group(tag) {
+        if tag == "shed" && area_m2 >= 250.0 {
+            return .Some(Archetype.WarehouseShed)
+        }
+        if tag == "service" && (area_m2 >= 500.0 || storeys >= 3u32) {
+            return .Some(Archetype.WarehouseShed)
+        }
+        return .Some(Archetype.OutbuildingGarage)
+    }
+    .None
+}
+
+/// Landuse + height-band fallback for untyped (`yes`/blank) buildings.
+priv fn landuse_archetype(inp: TypologyInput, storeys: u32, area: f64, height_m: f64) -> Archetype {
+    let lu = inp.landuse
+    if tag_in(lu, ["industrial", "railway", "port", "construction", "quarry", "landfill", "garages"]) {
+        if tag_is(lu, "garages") {
+            return Archetype.Parking
+        }
+        if area <= 200.0 && storeys <= 1u32 {
+            return Archetype.OutbuildingGarage
+        }
+        return Archetype.WarehouseShed
+    }
+    if tag_is(lu, "residential") || tag_is(lu, "dormitory") || tag_is(lu, "allotments") {
+        if area <= 280.0 && storeys <= 2u32 {
+            return Archetype.DetachedHouse
+        }
+        if area <= 420.0 && storeys <= 2u32 {
+            return Archetype.LowRiseApartment
+        }
+        if height_m >= TOWER_MIN_HEIGHT_M || storeys >= 13u32 {
+            return Archetype.GlassTower
+        }
+        return Archetype.LowRiseApartment
+    }
+    if tag_is(lu, "commercial") || tag_is(lu, "retail") || tag_is(lu, "mixed_use")
+        || tag_is(lu, "office") || tag_is(lu, "hotel") || tag_is(lu, "industrial_commercial") {
+        if height_m >= TOWER_MIN_HEIGHT_M || storeys >= 13u32 {
+            return Archetype.GlassTower
+        }
+        return Archetype.MidRiseOffice
+    }
+    if tag_is(lu, "university") || tag_is(lu, "school") || tag_is(lu, "college")
+        || tag_is(lu, "religious") || tag_is(lu, "cemetery") || tag_is(lu, "education")
+        || tag_is(lu, "institutional") {
+        return Archetype.Civic
+    }
+    if tag_is(lu, "parking") {
+        return Archetype.Parking
+    }
+    if tag_in(lu, ["grass", "forest", "meadow", "farmland", "orchard", "vineyard",
+                   "recreation_ground", "village_green", "pitch", "park", "greenfield"]) {
+        if area <= 250.0 {
+            return Archetype.OutbuildingGarage
+        }
+        return Archetype.Civic
+    }
+    // No usable landuse context → pure height / footprint band (documented in
+    // the README as the "no context" band).
+    if inp.footprint_area <= 1.0 {
+        return Archetype.Unknown
+    }
+    if height_m >= TOWER_MIN_HEIGHT_M || storeys >= 13u32 {
+        return Archetype.GlassTower
+    }
+    if storeys >= 5u32 || height_m >= 15.0 {
+        return Archetype.MidRiseOffice
+    }
+    if area >= 1000.0 && storeys <= 2u32 {
+        return Archetype.WarehouseShed
+    }
+    if area <= 250.0 && storeys <= 2u32 {
+        return Archetype.DetachedHouse
+    }
+    if area <= 450.0 && storeys <= 3u32 {
+        return Archetype.LowRiseApartment
+    }
+    Archetype.MidRiseOffice
+}
+
+/// Explicit-source archetype (Overture `class` → `subtype` → specific OSM
+/// `building=*` tag → `landuse` + height band). This is `resolve_archetype`
+/// without the storey prior (used internally where storeys are still being
+/// resolved).
+priv fn archetype_from_tags(inp: TypologyInput, storeys: u32, height_hint: f64) -> Archetype {
+    let area = inp.footprint_area
+    let hh = if height_hint > 0.0 { height_hint } else { storeys.to_f64() * FLOOR_H_M }
+    if inp.class is .Some(c) {
+        let m = map_tag(c.clone(), storeys, area, hh)
+        if m is .Some(a) {
+            return a
+        }
+    }
+    if inp.subtype is .Some(s) {
+        let m = map_tag(s.clone(), storeys, area, hh)
+        if m is .Some(a) {
+            return a
+        }
+    }
+    if inp.osm_building is .Some(b) {
+        if b != "yes" && b.len() > 0u64 {
+            let m = map_tag(b.clone(), storeys, area, hh)
+            if m is .Some(a) {
+                return a
+            }
+        }
+    }
+    landuse_archetype(inp, storeys, area, hh)
+}
+
+/// Resolves the building archetype from Overture `class` / `subtype`, the
+/// linked OSM `building` tag (ignored when `yes`), then the containing
+/// `landuse` + height band. Towers (≥ 45 m or ≥ 13 storeys) promote to
+/// `GlassTower` from office/apartment groups.
+pub fn resolve_archetype(inp: TypologyInput) -> Archetype {
+    if inp.footprint_area <= 1.0 && inp.class is .None && inp.subtype is .None
+        && inp.osm_building is .None && inp.landuse is .None {
+        return Archetype.Unknown
+    }
+    let st = resolve_storeys(inp)
+    let hh = if inp.height_m is .Some(h) { h } else { 0.0 }
+    archetype_from_tags(inp, st, hh)
+}
+
+/// Storeys, in priority order: `num_floors` (Overture) → `levels` (OSM) →
+/// `round(height_m / 3.1)` → `storeys_context` → archetype prior. Clamped to
+/// 1..200.
+pub fn resolve_storeys(inp: TypologyInput) -> u32 {
+    if inp.num_floors is .Some(v) && v >= 1u32 {
+        return clamp_storeys(v)
+    }
+    if inp.levels is .Some(v) && v >= 1u32 {
+        return clamp_storeys(v)
+    }
+    if inp.height_m is .Some(h) && h > 0.0 {
+        return stores_from_height(h)
+    }
+    if inp.storeys_context is .Some(v) && v >= 1u32 {
+        return clamp_storeys(v)
+    }
+    // Prior from the explicit tags only (no storey-dependent promotion yet):
+    // 2 storeys / 6.2 m is the neutral probe height.
+    let a = archetype_from_tags(inp, 2u32, 6.2)
+    archetype_prior_storeys(a)
+}
+
+/// Height: explicit `height_m` if present and > 0, else
+/// `height_from_storeys(storeys) + roof_allowance_m(archetype)`.
+pub fn resolve_height(inp: TypologyInput, archetype: Archetype, storeys: u32) -> f64 {
+    if inp.height_m is .Some(h) && h > 0.0 {
+        return h
+    }
+    height_from_storeys(storeys) + roof_allowance_m(archetype)
+}
+
+// ------------------------------------------------------------------ roofs --
+
+/// Parses an explicit `roof_shape` / `roof:shape` value. `.None` for empty /
+/// unknown names (callers fall back to the archetype prior).
+pub fn parse_roof_shape(v: Option<str>) -> Option<RoofForm> {
+    if v is .Some(s) {
+        if s == "flat" || s == "flat_roof" || s == "skillion" {
+            return .Some(RoofForm.Flat)
+        }
+        if s == "gabled" || s == "gable" || s == "gambrel" || s == "saltbox" || s == "double_saltbox" {
+            return .Some(RoofForm.Gable)
+        }
+        if s == "hipped" || s == "hip" || s == "pyramidal" || s == "half-hipped" {
+            return .Some(RoofForm.Hip)
+        }
+        if s == "sawtooth" || s == "saw_tooth" || s == "saw-tooth" {
+            return .Some(RoofForm.SawTooth)
+        }
+        if s == "mansard" || s == "side_hipped" {
+            return .Some(RoofForm.Mansard)
+        }
+    }
+    .None
+}
+
+/// Roof prior for an archetype (roof policy, spike 0b/0b.1):
+/// - DetachedHouse / SemiTerrace: fill ≥ 0.90 → OBB `Gable` 60 % / `Hip` 40 %
+///   by `pct(hash_str(id), 1)`; fill < 0.90 → `DfHip` (distance-field hip).
+/// - OutbuildingGarage: fill ≥ 0.90 → `Gable` 55 % / `Hip` 45 %; else `Flat`.
+/// - LowRiseApartment: `Mansard` 15 % when near-rect and ≤ 4 storeys (historic
+///   walk-up context), else `Flat`.
+/// - MidRiseOffice / GlassTower / Parking / Unknown: `Flat`.
+/// - WarehouseShed: `SawTooth` 25 % when footprint ≥ 1500 m², else `Flat`.
+/// - Civic: small pitched civic (area < 1200 m², ≤ 3 storeys): near-rect
+///   `Gable` 60 % / `Hip` 40 %, complex → `DfHip`; otherwise `Flat`.
+/// `seed` is `hash_str(inp.id)`.
+pub fn roof_prior(archetype: Archetype, obb_fill: f64, area_m2: f64, storeys: u32, seed: u64) -> RoofForm {
+    let near_rect = obb_fill >= NEAR_RECT_FILL
+    match archetype {
+        Archetype.DetachedHouse => {
+            if near_rect {
+                if pct(seed, 1u64) < 60u64 { RoofForm.Gable } else { RoofForm.Hip }
+            } else {
+                RoofForm.DfHip
+            }
+        },
+        Archetype.SemiTerrace => {
+            if near_rect {
+                if pct(seed, 1u64) < 60u64 { RoofForm.Gable } else { RoofForm.Hip }
+            } else {
+                RoofForm.DfHip
+            }
+        },
+        Archetype.OutbuildingGarage => {
+            if near_rect {
+                if pct(seed, 1u64) < 55u64 { RoofForm.Gable } else { RoofForm.Hip }
+            } else {
+                RoofForm.Flat
+            }
+        },
+        Archetype.LowRiseApartment => {
+            if near_rect && storeys <= 4u32 && pct(seed, 2u64) < 15u64 {
+                RoofForm.Mansard
+            } else {
+                RoofForm.Flat
+            }
+        },
+        Archetype.WarehouseShed => {
+            if area_m2 >= 1500.0 && pct(seed, 3u64) < 25u64 {
+                RoofForm.SawTooth
+            } else {
+                RoofForm.Flat
+            }
+        },
+        Archetype.Civic => {
+            if area_m2 < 1200.0 && storeys <= 3u32 {
+                if near_rect {
+                    if pct(seed, 1u64) < 60u64 { RoofForm.Gable } else { RoofForm.Hip }
+                } else {
+                    RoofForm.DfHip
+                }
+            } else {
+                RoofForm.Flat
+            }
+        },
+        Archetype.MidRiseOffice => RoofForm.Flat,
+        Archetype.GlassTower => RoofForm.Flat,
+        Archetype.Parking => RoofForm.Flat,
+        Archetype.Unknown => RoofForm.Flat
+    }
+}
+
+/// Roof form: explicit `roof_shape` when recognised, else `roof_prior`.
+pub fn roof_form(inp: TypologyInput, archetype: Archetype, storeys: u32) -> RoofForm {
+    let seed = hash_str(inp.id)
+    let exp = parse_roof_shape(inp.roof_shape)
+    if exp is .Some(r) {
+        return r
+    }
+    roof_prior(archetype, inp.obb_fill, inp.footprint_area, storeys, seed)
+}
+
+/// Roof pitch in degrees for a roof form: Flat 0, Gable 35, Hip 30,
+/// SawTooth 20 (glazed tooth face ~20° from horizontal), Mansard 65 (skirt),
+/// DfHip 30.
+pub fn roof_pitch_deg(r: RoofForm) -> f64 {
+    match r {
+        RoofForm.Flat => 0.0,
+        RoofForm.Gable => 35.0,
+        RoofForm.Hip => 30.0,
+        RoofForm.SawTooth => 20.0,
+        RoofForm.Mansard => 65.0,
+        RoofForm.DfHip => 30.0
+    }
+}
+
+// ---------------------------------------------------------- setback/style --
+
+/// Front setback prior in metres: DetachedHouse 4–6 m (4/5/6 by hash),
+/// SemiTerrace 3.0, LowRiseApartment 2.5, MidRiseOffice 0.5–1.5, GlassTower
+/// 0.5, Civic 2.0, WarehouseShed 3.0, OutbuildingGarage 1.0, Parking 0.5,
+/// Unknown 1.5.
+pub fn resolve_setback(archetype: Archetype, seed: u64) -> f64 {
+    match archetype {
+        Archetype.DetachedHouse => 4.0 + (seed % 3u64).to_f64(),
+        Archetype.SemiTerrace => 3.0,
+        Archetype.LowRiseApartment => 2.5,
+        Archetype.MidRiseOffice => 0.5 + 0.5 * (seed % 3u64).to_f64(),
+        Archetype.GlassTower => 0.5,
+        Archetype.Civic => 2.0,
+        Archetype.WarehouseShed => 3.0,
+        Archetype.OutbuildingGarage => 1.0,
+        Archetype.Parking => 0.5,
+        Archetype.Unknown => 1.5
+    }
+}
+
+/// Facade style prior with the regional rule: houses (DetachedHouse,
+/// SemiTerrace, OutbuildingGarage) are `Brick` 75 % / `Render` 25 % in the
+/// Chicago region, `Siding` 55 % / `Render` 45 % in the Golden region, and
+/// `Render` 40 % / `Brick` 30 % / `Siding` 30 % elsewhere by
+/// `pct(seed, 4)`; LowRiseApartment is `Brick` 70 % / `Render` 30 % (Chicago),
+/// `Render` 50 / `Brick` 50 (Golden), 60/40 otherwise; MidRiseOffice → `Grid`,
+/// GlassTower → `Glass`, WarehouseShed → `Warehouse`, Civic → `Civic`,
+/// Parking/Unknown → `Render`.
+pub fn resolve_style(archetype: Archetype, region_name: str, seed: u64) -> Style {
+    let roll = pct(seed, 4u64)
+    let chicago = region_name == "chicago"
+    let golden = region_name == "golden"
+    match archetype {
+        Archetype.DetachedHouse => {
+            if golden {
+                if roll < 55u64 { Style.Siding } else { Style.Render }
+            } else if chicago {
+                if roll < 75u64 { Style.Brick } else { Style.Render }
+            } else {
+                if roll < 40u64 { Style.Render } else if roll < 70u64 { Style.Brick } else { Style.Siding }
+            }
+        },
+        Archetype.SemiTerrace => {
+            if golden {
+                if roll < 55u64 { Style.Siding } else { Style.Render }
+            } else if chicago {
+                if roll < 75u64 { Style.Brick } else { Style.Render }
+            } else {
+                if roll < 40u64 { Style.Render } else if roll < 70u64 { Style.Brick } else { Style.Siding }
+            }
+        },
+        Archetype.OutbuildingGarage => {
+            if golden {
+                if roll < 55u64 { Style.Siding } else { Style.Render }
+            } else if chicago {
+                if roll < 75u64 { Style.Brick } else { Style.Render }
+            } else {
+                if roll < 40u64 { Style.Render } else if roll < 70u64 { Style.Brick } else { Style.Siding }
+            }
+        },
+        Archetype.LowRiseApartment => {
+            if chicago {
+                if roll < 70u64 { Style.Brick } else { Style.Render }
+            } else if golden {
+                if roll < 50u64 { Style.Render } else { Style.Brick }
+            } else {
+                if roll < 60u64 { Style.Brick } else { Style.Render }
+            }
+        },
+        Archetype.MidRiseOffice => Style.Grid,
+        Archetype.GlassTower => Style.Glass,
+        Archetype.WarehouseShed => Style.Warehouse,
+        Archetype.Civic => Style.Civic,
+        Archetype.Parking => Style.Render,
+        Archetype.Unknown => Style.Render
+    }
+}
+
+/// Wall material from the style: Brick→Brick, Render→Render, Glass→Glass,
+/// Grid→Stone, Warehouse→Metal, Civic→Stone, Siding→Siding. `Material.Wood`
+/// is reserved (porch/trim consumers) and not produced by `resolve`.
+pub fn material_of(style: Style) -> Material {
+    match style {
+        Style.Brick => Material.Brick,
+        Style.Render => Material.Render,
+        Style.Glass => Material.Glass,
+        Style.Grid => Material.Stone,
+        Style.Warehouse => Material.Metal,
+        Style.Civic => Material.Stone,
+        Style.Siding => Material.Siding
+    }
+}
+
+// ------------------------------------------------------------------ parts --
+
+/// Parts flags: GlassTower → tower + podium (podium when `has_parts`,
+/// `min_height_m ≥ 4`, or footprint ≥ 1400 m²); MidRiseOffice → podium when
+/// `has_parts`/`min_height_m ≥ 4`; DetachedHouse → porch 60 %, attached
+/// garage 25 % (area ≥ 110 m²), rear extension 20 %; SemiTerrace → porch 50 %,
+/// rear extension 30 %; others none. House flags are deterministic hash priors
+/// (salts 5/6/7), not data.
+pub fn resolve_parts(inp: TypologyInput, archetype: Archetype, seed: u64) -> TypologyParts {
+    let p = TypologyParts.none()
+    let has_min_height = if inp.min_height_m is .Some(mh) { mh >= 4.0 } else { false }
+    match archetype {
+        Archetype.GlassTower => {
+            p.tower = true
+            if inp.has_parts || has_min_height || inp.footprint_area >= 1400.0 {
+                p.podium = true
+            }
+        },
+        Archetype.MidRiseOffice => {
+            if inp.has_parts || has_min_height {
+                p.podium = true
+            }
+        },
+        Archetype.DetachedHouse => {
+            if pct(seed, 5u64) < 60u64 {
+                p.porch = true
+            }
+            if inp.footprint_area >= 110.0 && pct(seed, 6u64) < 25u64 {
+                p.garage = true
+            }
+            if pct(seed, 7u64) < 20u64 {
+                p.rear_extension = true
+            }
+        },
+        Archetype.SemiTerrace => {
+            if pct(seed, 5u64) < 50u64 {
+                p.porch = true
+            }
+            if pct(seed, 7u64) < 30u64 {
+                p.rear_extension = true
+            }
+        },
+        _ => {}
+    }
+    p
+}
+
+// ----------------------------------------------------------- provenance --
+
+/// Provenance mask of the explicit fields present on `inp` (used by the
+/// resolver; `SRC_OSM_BUILDING` requires a specific tag, not `yes`).
+pub fn sources_mask(inp: TypologyInput) -> u32 {
+    let m = 0u32
+    if inp.class is .Some(v) {
+        if v.len() > 0u64 { m = m | SRC_CLASS }
+    }
+    if inp.subtype is .Some(v) {
+        if v.len() > 0u64 { m = m | SRC_SUBTYPE }
+    }
+    if inp.osm_building is .Some(v) {
+        if v.len() > 0u64 && v != "yes" { m = m | SRC_OSM_BUILDING }
+    }
+    if inp.levels is .Some(v) {
+        if v >= 1u32 { m = m | SRC_LEVELS }
+    }
+    if inp.height_m is .Some(v) {
+        if v > 0.0 { m = m | SRC_HEIGHT }
+    }
+    if inp.num_floors is .Some(v) {
+        if v >= 1u32 { m = m | SRC_FLOORS }
+    }
+    if inp.roof_shape is .Some(v) {
+        if v.len() > 0u64 { m = m | SRC_ROOF }
+    }
+    if inp.landuse is .Some(v) {
+        if v.len() > 0u64 { m = m | SRC_LANDUSE }
+    }
+    if inp.has_parts {
+        m = m | SRC_PARTS
+    }
+    if inp.storeys_context is .Some(v) {
+        if v >= 1u32 { m = m | SRC_CONTEXT }
+    }
+    m
+}
+
+// ---------------------------------------------------------------- resolve --
+
+/// Resolves one building into a `TypologySpec`. Deterministic: same input →
+/// identical spec; variety (gable/hip, setback bucket, porch/garage flags,
+/// regional style roll) comes from `hash_str(inp.id)`.
+pub fn resolve(inp: TypologyInput) -> TypologySpec {
+    let seed = hash_str(inp.id)
+    let mask = sources_mask(inp)
+    let storeys = resolve_storeys(inp)
+    let archetype = resolve_archetype(inp)
+    let height_m = resolve_height(inp, archetype, storeys)
+    let roof = roof_form(inp, archetype, storeys)
+    let setback_m = resolve_setback(archetype, seed)
+    let style = resolve_style(archetype, inp.region_name.clone(), seed)
+    let material = material_of(style)
+    let parts = resolve_parts(inp, archetype, seed)
+    let from_data = (mask & SRC_EXPLICIT_MASK) != 0u32
+    TypologySpec {
+        archetype: archetype,
+        storeys: storeys,
+        height_m: height_m,
+        roof_form: roof,
+        roof_pitch_deg: roof_pitch_deg(roof),
+        setback_m: setback_m,
+        style: style,
+        material: material,
+        parts: parts,
+        from_data: from_data,
+        sources_mask: mask
+    }
+}
+
+// ---------------------------------------------------------------- summary --
+
+/// Per-bundle summary over a slice of inputs (`resolve` run on each).
+@derive(Eq)
+pub struct BundleSummary {
+    pub n: u64
+    pub from_data_count: u64
+    pub from_data_fraction: f64
+    pub archetype_hist: [u64; 10]
+    pub roof_hist: [u64; 6]
+    pub style_hist: [u64; 7]
+}
+
+/// Summarises a bundle: counts, `from_data` share, archetype / roof / style
+/// histograms indexed by `archetype_index` / `roof_index` / `style_index`.
+pub fn sample_bundle_summary(xs: [TypologyInput]) -> BundleSummary {
+    let arch: [u64; 10] = [0u64, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let roofs: [u64; 6] = [0u64, 0, 0, 0, 0, 0]
+    let styles: [u64; 7] = [0u64, 0, 0, 0, 0, 0, 0]
+    let fd = 0u64
+    for x in xs {
+        let spec = resolve(x)
+        let ai = archetype_index(spec.archetype)
+        arch[ai] += 1u64
+        let ri = roof_index(spec.roof_form)
+        roofs[ri] += 1u64
+        let si = style_index(spec.style)
+        styles[si] += 1u64
+        if spec.from_data {
+            fd += 1u64
+        }
+    }
+    let n = xs.len()
+    let frac = if n > 0u64 { fd.to_f64() / n.to_f64() } else { 0.0 }
+    BundleSummary {
+        n: n,
+        from_data_count: fd,
+        from_data_fraction: frac,
+        archetype_hist: arch,
+        roof_hist: roofs,
+        style_hist: styles
+    }
+}
+
+/// `from_data` fraction over a slice of inputs (0.0 for an empty slice).
+pub fn from_data_fraction(xs: [TypologyInput]) -> f64 {
+    let n = xs.len()
+    if n == 0u64 {
+        return 0.0
+    }
+    let fd = 0u64
+    for x in xs {
+        if (sources_mask(x) & SRC_EXPLICIT_MASK) != 0u32 {
+            fd += 1u64
+        }
+    }
+    fd.to_f64() / n.to_f64()
+}
+
+// ---------------------------------------------------------------- parsing --
+
+priv fn s_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let v = c.opt_str(key)?
+    v ?? fallback
+}
+
+/// Parses a `buildings.json` bundle (from `tools/loc_bake`) into
+/// `TypologyInput` list. Field mapping: Overture `levels` → `num_floors`;
+/// OSM `osm.levels` → `levels`; `osm.building` → `osm_building`;
+/// `rings[0][0]` → footprint ring → `footprint_area` / `obb_fill`.
+/// `osm.height` is used as `height_m` only when the top-level `height_m` is
+/// absent; `roof_shape` is the top-level value or `osm.roof_shape`.
+pub fn parse_buildings_json(text: str, region_name: str) -> Vec<TypologyInput> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let arr = std.json.Cursor.new(bytes)
+    let out = Vec.with_capacity<TypologyInput>(64u64)
+    let more = true
+    while more {
+        let nxt = arr.next_elem()?
+        if nxt is .Some(el) {
+            let fp = Vec.with_capacity<FootPt>(8u64)
+            let rings_opt = el.opt_field("rings")?
+            if rings_opt is .Some(rings) {
+                let first = rings.next_elem()?
+                if first is .Some(ring) {
+                    let rcur = ring.clone()
+                    fp = parse_ring(mut rcur)?
+                }
+            }
+            let area = ring_area(fp.view_of())
+            let fill = rect_fill(fp.view_of())
+            let h_top = el.opt_f64("height_m")?
+            let rs_top = el.opt_str("roof_shape")?
+            let osm_opt = el.opt_field("osm")?
+            let ob: Option<str> = .None
+            let ol: Option<u64> = .None
+            let oh: Option<f64> = .None
+            let ors: Option<str> = .None
+            if osm_opt is .Some(o) {
+                ob = o.opt_str("building")?
+                ol = o.opt_u64("levels")?
+                oh = o.opt_f64("height")?
+                ors = o.opt_str("roof_shape")?
+            }
+            let nfl = el.opt_u64("levels")?
+            let num_floors: Option<u32> = match nfl {
+                .Some(v) => if v >= 1u64 { .Some(v.to_u32()) } else { .None },
+                .None => .None
+            }
+            let levels: Option<u32> = match ol {
+                .Some(v) => if v >= 1u64 { .Some(v.to_u32()) } else { .None },
+                .None => .None
+            }
+            let height_m: Option<f64> = match h_top {
+                .Some(v) => if v > 0.0 { .Some(v) } else { .None },
+                .None => match oh {
+                    .Some(v) => if v > 0.0 { .Some(v) } else { .None },
+                    .None => .None
+                }
+            }
+            let roof_shape: Option<str> = match rs_top {
+                .Some(v) => if v.len() > 0u64 { .Some(v) } else { .None },
+                .None => ors
+            }
+            out.push(TypologyInput {
+                id: s_or(el, "id", "")?,
+                class: el.opt_str("class")?,
+                subtype: el.opt_str("subtype")?,
+                osm_building: ob,
+                levels: levels,
+                height_m: height_m,
+                num_floors: num_floors,
+                roof_shape: roof_shape,
+                landuse: el.opt_str("landuse")?,
+                footprint_area: area,
+                obb_fill: fill,
+                storeys_context: .None,
+                has_parts: el.opt_bool("has_parts")? ?? false,
+                min_height_m: el.opt_f64("min_height_m")?,
+                region_name: region_name.clone()
+            })
+        } else {
+            more = false
+        }
+    }
+    out
+}
+
+priv fn parse_ring(mut ring: std.json.Cursor) -> Vec<FootPt> fails { std.json.Bad } {
+    let out = Vec.with_capacity<FootPt>(8u64)
+    let more = true
+    while more {
+        let p = ring.next_elem()?
+        if p is .Some(pt) {
+            let x = pt.index(0)?.as_f64()?
+            let z = pt.index(1)?.as_f64()?
+            out.push(FootPt { x: x, z: z })
+        } else {
+            more = false
+        }
+    }
+    out
+}
