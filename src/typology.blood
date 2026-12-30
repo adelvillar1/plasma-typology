@@ -1323,7 +1323,8 @@ pub fn parse_buildings_json(text: str, region_name: str) -> Vec<TypologyInput> f
         if nxt is .Some(el) {
             let fp = Vec.with_capacity<FootPt>(8u64)
             let rings_opt = el.opt_field("rings")?
-            if rings_opt is .Some(rings) {
+            if rings_opt is .Some(rings0) {
+                let rings = rings0
                 let first = rings.next_elem()?
                 if first is .Some(ring) {
                     let rcur = ring.clone()
