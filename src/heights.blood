@@ -1,0 +1,176 @@
+/// Neighbourhood height inference and registry-height merge policy (Wave 17
+/// P2, ported from city-3d's `neighbourhood()` / `guessHeight()` approach,
+/// MIT). Pure and deterministic: 100 m cells aggregate built share and the
+/// median of known heights; missing heights are guessed from the neighbour
+/// median (0.7..1.3 jitter, clamped 4.5..30 m) or from footprint area and the
+/// built-share density prior; isolated buildings are capped at sqrt(area).
+/// Party-wall and under-stack signals complete the massing context, and the
+/// EUBUCCO merge policy (40 % coverage, median, x1.2 for floor-only countries)
+/// is exposed as a pure helper for the offline bake.
+namespace typology
+
+/// Side length of one inference cell in metres.
+pub const HEIGHT_CELL_M: f64 = 100.0
+
+/// Known/guessed height statistics of one cell.
+pub struct HeightCell {
+    /// Built area in the cell: sum of footprint areas capped at 1500 m² each.
+    pub built_m2: f64
+    /// Number of buildings in the cell whose height came from a tag.
+    pub known_n: u64
+    /// Number of buildings whose height would have to be guessed.
+    pub guessed_n: u64
+    /// Tagged heights (m) of the known buildings in this cell.
+    pub heights: Vec<f64>
+}
+
+/// Prior drawn from the neighbourhood around a footprint.
+@derive(Copy)
+pub struct HeightPrior {
+    /// Median tagged height of the neighbours (m), or `.None` when too few
+    /// known buildings or known share is at most 50 %.
+    pub usual_m: Option<f64>
+    /// Built share of the cell in 0..1 (`built_m2 / cell_area_m2`).
+    pub town: f64
+}
+
+/// Empty cell.
+pub fn HeightCell.empty() -> HeightCell {
+    HeightCell { built_m2: 0.0, known_n: 0u64, guessed_n: 0u64, heights: Vec.new<f64>() }
+}
+
+/// Median of `values` (sorted copy; even counts average the two middle
+/// values). `.None` for an empty slice. Pure / total.
+pub fn median(values: [f64]) -> Option<f64> {
+    let n = values.len()
+    if n == 0u64 { return .None }
+    let copy = Vec.with_capacity<f64>(n)
+    let i = 0u64
+    while i < n {
+        copy.push(values[i])
+        i += 1u64
+    }
+    // Selection sort (cells hold only a few dozen buildings).
+    let a = 0u64
+    while a < n {
+        let b = a + 1u64
+        let mut_min = a
+        while b < n {
+            if copy[b] < copy[mut_min] { mut_min = b }
+            b += 1u64
+        }
+        if mut_min != a {
+            let tmp = copy[a]
+            copy[a] = copy[mut_min]
+            copy[mut_min] = tmp
+        }
+        a += 1u64
+    }
+    if n % 2u64 == 1u64 {
+        return .Some(copy[n / 2u64].clone())
+    }
+    .Some((copy[n / 2u64 - 1u64].clone() + copy[n / 2u64].clone()) * 0.5)
+}
+
+/// Derive a `HeightPrior` from one cell. `cell_area_m2` is the cell's ground
+/// area (default `HEIGHT_CELL_M * HEIGHT_CELL_M`). `usual_m` requires more
+/// than 11 known heights AND more than 50 % of the cell's buildings known
+/// (city-3d's rule); `town` is `built_m2 / cell_area_m2` clamped to 0..1.
+pub fn prior_from_cell(cell: HeightCell, cell_area_m2: f64) -> HeightPrior {
+    let area = if cell_area_m2 <= 0.0 { HEIGHT_CELL_M * HEIGHT_CELL_M } else { cell_area_m2 }
+    let mut_town = cell.built_m2 / area
+    if mut_town < 0.0 { mut_town = 0.0 }
+    if mut_town > 1.0 { mut_town = 1.0 }
+    let total = cell.known_n + cell.guessed_n
+    let usual: Option<f64> = if cell.known_n > 11u64 && cell.known_n * 2u64 > total {
+        median(cell.heights.view_of())
+    } else {
+        Option<f64>.None
+    }
+    HeightPrior { usual_m: usual, town: mut_town }
+}
+
+/// Cell grid index for a point (x, z) in a square window of `size_m` centred
+/// on the origin split into `n` cells per side. Clamped into range.
+pub fn cell_index(x: f64, z: f64, size_m: f64, n: u64) -> (u64, u64) {
+    if n == 0u64 { return (0u64, 0u64) }
+    let half = size_m * 0.5
+    let fx = std.f64.floor((x + half) / HEIGHT_CELL_M)
+    let fz = std.f64.floor((z + half) / HEIGHT_CELL_M)
+    let mut_ix = 0u64
+    let mut_iz = 0u64
+    if fx > 0.0 { mut_ix = fx.to_u64() }
+    if fz > 0.0 { mut_iz = fz.to_u64() }
+    if mut_ix >= n { mut_ix = n - 1u64 }
+    if mut_iz >= n { mut_iz = n - 1u64 }
+    (mut_ix, mut_iz)
+}
+
+/// Guess a height (m) for a building with only a footprint. Ports city-3d's
+/// `guessHeight()` shape: when the neighbour median `usual_m` is known use
+/// `usual * (0.7..1.3)` clamped to 4.5..30 m; otherwise use footprint area and
+/// the built-share `town` prior (`3.5 + sqrt(area) * (0.35 + 0.55 * town)`
+/// with a deterministic 0.85..1.15 draw, clamped 3..30 m). `isolated` caps the
+/// result at `max(4, sqrt(area))` ("a kiosk among blocks is not a tower").
+/// Deterministic for a given `seed`.
+pub fn guess_height(area_m2: f64, seed: u64, usual_m: Option<f64>, town: f64, isolated: bool) -> f64 {
+    let a = if area_m2 < 1.0 { 1.0 } else { area_m2 }
+    let mut_town = town
+    if mut_town < 0.0 { mut_town = 0.0 }
+    if mut_town > 1.0 { mut_town = 1.0 }
+    let j1 = 0.7 + (pct(seed, 0x51u64).to_f64() / 100.0) * 0.6
+    let mut_h = 0.0
+    if usual_m is .Some(u) {
+        if u > 0.0 {
+            mut_h = std.f64.min(30.0, std.f64.max(4.5, u * j1))
+        } else {
+            mut_h = area_prior(a, mut_town, seed)
+        }
+    } else {
+        mut_h = area_prior(a, mut_town, seed)
+    }
+    if isolated {
+        let cap = std.f64.max(4.0, std.f64.sqrt(a))
+        if mut_h > cap { mut_h = cap }
+    }
+    mut_h
+}
+
+priv fn area_prior(a: f64, town: f64, seed: u64) -> f64 {
+    let base = 3.5 + std.f64.sqrt(a) * (0.35 + 0.55 * town)
+    let j2 = 0.85 + (pct(seed, 0x77u64).to_f64() / 100.0) * 0.30
+    std.f64.min(30.0, std.f64.max(3.0, base * j2))
+}
+
+/// Shed heuristic (city-3d): large low single-ring footprint in a low-density
+/// cell (`area > 1100 m²`, `top < 13 m`, single ring, `town < 0.7`).
+pub fn shed_like(area_m2: f64, height_m: f64, town: f64, single_ring: bool) -> bool {
+    area_m2 > 1100.0 && height_m < 13.0 && single_ring && town < 0.7
+}
+
+/// Whether the shared wall with a neighbour taller-or-equal (within 0.5 m) by
+/// at least 1 m hides the own wall (party-wall detection). Pure.
+pub fn wall_hidden(own_height_m: f64, neighbour_height_m: f64, shared_wall_m: f64) -> bool {
+    shared_wall_m >= 1.0 && neighbour_height_m >= own_height_m - 0.5
+}
+
+/// Whether a building stands under a taller part/tower: true when any part
+/// height exceeds `own_height_m * 1.25` (under-stack; roofs of the lower mass
+/// should be skipped under the tower).
+pub fn under_stack(own_height_m: f64, part_heights_m: [f64]) -> bool {
+    let i = 0u64
+    while i < part_heights_m.len() {
+        if part_heights_m[i] > own_height_m * 1.25 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// EUBUCCO registry-height merge policy: `.None` when footprint sample
+/// coverage is below 0.40; otherwise the sampled median, multiplied by 1.2
+/// when the source country only records floor counts (city-3d's correction).
+pub fn eubucco_adjust(median_h_m: f64, coverage: f64, from_floors_only: bool) -> Option<f64> {
+    if coverage < 0.40 || median_h_m <= 0.0 || !std.f64.is_finite(median_h_m) { return .None }
+    if from_floors_only { return .Some(median_h_m * 1.2) }
+    .Some(median_h_m)
+}

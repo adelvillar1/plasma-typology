@@ -1,8 +1,9 @@
-// typology v0.1.0 — pure building-typology resolver (Wave 11 Phase 2).
+// typology v0.2.0 — pure building-typology resolver (Wave 11 Phase 2) +
+// neighbourhood height inference (Wave 17 P2 heights.blood).
 // L1 pure library: no `needs`, no `fails` beyond JSON parsing, no I/O.
 Package {
     name: "typology"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [
         Dep { name: "geom" },
         Dep { name: "geodesy" }

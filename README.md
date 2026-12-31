@@ -7,7 +7,7 @@ typology decision — archetype, storeys, height, roof form, pitch, setback,
 facade style, material, parts, and an honest data-vs-prior provenance — without
 any geometry, renderer, I/O or model call.
 
-Status: **v0.1.0** (Blood 0.0.19, macOS arm64). Pure L1 library: no `needs`, no
+Status: **v0.2.0 — neighbourhood height inference (`src/heights.blood`): `median`, `HeightCell`/`HeightPrior`, `prior_from_cell` (usual = median when >11 known and >50 % known), `cell_index`, `guess_height` (usual × 0.7..1.3 clamp 4.5..30 or area+town prior, isolated sqrt(area) cap, deterministic via seed), `shed_like`, `wall_hidden` (party wall), `under_stack`, `eubucco_adjust` (0.40 coverage, ×1.2 floor-only). v0.1.0** (Blood 0.0.19, macOS arm64). Pure L1 library: no `needs`, no
 filesystem/network/GPU, no RNG state. The only `fails` is `std.json.Bad` on the
 optional `parse_buildings_json`. Dependencies: `geom` (`geom.Rect` for ring
 bounds), `geodesy` (`metres_per_deg_lat` / `metres_per_deg_lon` for the local
