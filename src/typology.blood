@@ -55,6 +55,13 @@ pub enum RoofForm {
     SawTooth
     Mansard
     DfHip
+    Gambrel
+    Saltbox
+    Skillion
+    HalfHip
+    Pyramid
+    Cone
+    Spire
 }
 
 /// Facade style family (facade v0.6.0 style names; `siding` is the residential
@@ -129,7 +136,14 @@ pub fn roof_name(r: RoofForm) -> str {
         RoofForm.Hip => "hip",
         RoofForm.SawTooth => "saw_tooth",
         RoofForm.Mansard => "mansard",
-        RoofForm.DfHip => "df_hip"
+        RoofForm.DfHip => "df_hip",
+        RoofForm.Gambrel => "gambrel",
+        RoofForm.Saltbox => "saltbox",
+        RoofForm.Skillion => "skillion",
+        RoofForm.HalfHip => "half_hip",
+        RoofForm.Pyramid => "pyramid",
+        RoofForm.Cone => "cone",
+        RoofForm.Spire => "spire"
     }
 }
 
@@ -141,7 +155,14 @@ pub fn roof_index(r: RoofForm) -> u64 {
         RoofForm.Hip => 2u64,
         RoofForm.SawTooth => 3u64,
         RoofForm.Mansard => 4u64,
-        RoofForm.DfHip => 5u64
+        RoofForm.DfHip => 5u64,
+        RoofForm.Gambrel => 6u64,
+        RoofForm.Saltbox => 7u64,
+        RoofForm.Skillion => 8u64,
+        RoofForm.HalfHip => 9u64,
+        RoofForm.Pyramid => 10u64,
+        RoofForm.Cone => 11u64,
+        RoofForm.Spire => 12u64
     }
 }
 
@@ -919,14 +940,35 @@ pub fn resolve_height(inp: TypologyInput, archetype: Archetype, storeys: u32) ->
 /// unknown names (callers fall back to the archetype prior).
 pub fn parse_roof_shape(v: Option<str>) -> Option<RoofForm> {
     if v is .Some(s) {
-        if s == "flat" || s == "flat_roof" || s == "skillion" {
+        if s == "flat" || s == "flat_roof" {
             return .Some(RoofForm.Flat)
         }
-        if s == "gabled" || s == "gable" || s == "gambrel" || s == "saltbox" || s == "double_saltbox" {
+        if s == "gabled" || s == "gable" || s == "cross_gabled" || s == "cross-gabled" {
             return .Some(RoofForm.Gable)
         }
-        if s == "hipped" || s == "hip" || s == "pyramidal" || s == "half-hipped" {
+        if s == "gambrel" {
+            return .Some(RoofForm.Gambrel)
+        }
+        if s == "saltbox" || s == "salt_box" || s == "double_saltbox" {
+            return .Some(RoofForm.Saltbox)
+        }
+        if s == "skillion" || s == "lean_to" || s == "shed" || s == "single_slope" {
+            return .Some(RoofForm.Skillion)
+        }
+        if s == "hipped" || s == "hip" {
             return .Some(RoofForm.Hip)
+        }
+        if s == "half-hipped" || s == "half_hipped" || s == "half_hip" {
+            return .Some(RoofForm.HalfHip)
+        }
+        if s == "pyramidal" || s == "pyramid" {
+            return .Some(RoofForm.Pyramid)
+        }
+        if s == "cone" {
+            return .Some(RoofForm.Cone)
+        }
+        if s == "spire" {
+            return .Some(RoofForm.Spire)
         }
         if s == "sawtooth" || s == "saw_tooth" || s == "saw-tooth" {
             return .Some(RoofForm.SawTooth)
@@ -1025,7 +1067,14 @@ pub fn roof_pitch_deg(r: RoofForm) -> f64 {
         RoofForm.Hip => 30.0,
         RoofForm.SawTooth => 20.0,
         RoofForm.Mansard => 65.0,
-        RoofForm.DfHip => 30.0
+        RoofForm.DfHip => 30.0,
+        RoofForm.Gambrel => 55.0,
+        RoofForm.Saltbox => 35.0,
+        RoofForm.Skillion => 15.0,
+        RoofForm.HalfHip => 32.0,
+        RoofForm.Pyramid => 40.0,
+        RoofForm.Cone => 45.0,
+        RoofForm.Spire => 60.0
     }
 }
 

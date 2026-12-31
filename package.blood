@@ -3,7 +3,7 @@
 // L1 pure library: no `needs`, no `fails` beyond JSON parsing, no I/O.
 Package {
     name: "typology"
-    version: "0.2.0"
+    version: "0.3.0"
     deps: [
         Dep { name: "geom" },
         Dep { name: "geodesy" }

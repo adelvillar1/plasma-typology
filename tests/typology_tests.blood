@@ -221,7 +221,14 @@ test "typology: roof form (explicit roof_shape, OBB gable/hip vs distance-field 
     assert typology.parse_roof_shape(.Some("flat".clone())) == .Some(typology.RoofForm.Flat)
     assert typology.parse_roof_shape(.Some("sawtooth".clone())) == .Some(typology.RoofForm.SawTooth)
     assert typology.parse_roof_shape(.Some("mansard".clone())) == .Some(typology.RoofForm.Mansard)
-    assert typology.parse_roof_shape(.Some("pyramidal".clone())) == .Some(typology.RoofForm.Hip)
+    assert typology.parse_roof_shape(.Some("pyramidal".clone())) == .Some(typology.RoofForm.Pyramid)
+    assert typology.parse_roof_shape(.Some("gambrel".clone())) == .Some(typology.RoofForm.Gambrel)
+    assert typology.parse_roof_shape(.Some("saltbox".clone())) == .Some(typology.RoofForm.Saltbox)
+    assert typology.parse_roof_shape(.Some("skillion".clone())) == .Some(typology.RoofForm.Skillion)
+    assert typology.parse_roof_shape(.Some("lean_to".clone())) == .Some(typology.RoofForm.Skillion)
+    assert typology.parse_roof_shape(.Some("half-hipped".clone())) == .Some(typology.RoofForm.HalfHip)
+    assert typology.parse_roof_shape(.Some("cone".clone())) == .Some(typology.RoofForm.Cone)
+    assert typology.parse_roof_shape(.Some("spire".clone())) == .Some(typology.RoofForm.Spire)
     assert typology.parse_roof_shape(.Some("round".clone())) == .None
     assert typology.parse_roof_shape(.None) == .None
     // House, near-rect (fill >= 0.90): gable 60 % / hip 40 % by hash of id, both in the mix.
