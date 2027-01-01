@@ -7,7 +7,7 @@ typology decision — archetype, storeys, height, roof form, pitch, setback,
 facade style, material, parts, and an honest data-vs-prior provenance — without
 any geometry, renderer, I/O or model call.
 
-Status: **v0.3.0 — `RoofForm` extended with 7 forms (Gambrel, Saltbox, Skillion, HalfHip, Pyramid, Cone, Spire) matching facade v0.12.0 ids 6..12; `roof_name`/`roof_id`/`roof_pitch_deg` (55/35/15/32/40/45/60°) and `parse_roof_shape` (gambrel, saltbox/salt_box/double_saltbox, skillion/lean_to/shed, half_hipped/half-hipped, pyramid/pyramidal, cone, spire; skillion no longer maps to Flat; pyramidal no longer maps to Hip). v0.2.0 — neighbourhood height inference (`src/heights.blood`): `median`, `HeightCell`/`HeightPrior`, `prior_from_cell` (usual = median when >11 known and >50 % known), `cell_index`, `guess_height` (usual × 0.7..1.3 clamp 4.5..30 or area+town prior, isolated sqrt(area) cap, deterministic via seed), `shed_like`, `wall_hidden` (party wall), `under_stack`, `eubucco_adjust` (0.40 coverage, ×1.2 floor-only). v0.1.0** (Blood 0.0.19, macOS arm64). Pure L1 library: no `needs`, no
+Status: **v0.3.1 — metadata fix: `VERSION` was still `"0.1.0"` and `ROOF_COUNT` was still `6` after the v0.3.0 RoofForm expansion (the enum already carried all 13 variants; both now report `"0.3.1"` / `13`). v0.3.0 — `RoofForm` extended with 7 forms (Gambrel, Saltbox, Skillion, HalfHip, Pyramid, Cone, Spire) matching facade v0.12.0 ids 6..12; `roof_name`/`roof_id`/`roof_pitch_deg` (55/35/15/32/40/45/60°) and `parse_roof_shape` (gambrel, saltbox/salt_box/double_saltbox, skillion/lean_to/shed, half_hipped/half-hipped, pyramid/pyramidal, cone, spire; skillion no longer maps to Flat; pyramidal no longer maps to Hip). v0.2.0 — neighbourhood height inference (`src/heights.blood`): `median`, `HeightCell`/`HeightPrior`, `prior_from_cell` (usual = median when >11 known and >50 % known), `cell_index`, `guess_height` (usual × 0.7..1.3 clamp 4.5..30 or area+town prior, isolated sqrt(area) cap, deterministic via seed), `shed_like`, `wall_hidden` (party wall), `under_stack`, `eubucco_adjust` (0.40 coverage, ×1.2 floor-only). v0.1.0** (Blood 0.0.19, macOS arm64). Pure L1 library: no `needs`, no
 filesystem/network/GPU, no RNG state. The only `fails` is `std.json.Bad` on the
 optional `parse_buildings_json`. Dependencies: `geom` (`geom.Rect` for ring
 bounds), `geodesy` (`metres_per_deg_lat` / `metres_per_deg_lon` for the local
@@ -29,13 +29,13 @@ Everything lives in `namespace typology` (one file, `src/typology.blood`).
   GlassTower, WarehouseShed, Civic, OutbuildingGarage, Parking, Unknown }`
   (`ARCHETYPE_COUNT = 10`), `archetype_name(a) -> str`,
   `archetype_index(a) -> u64`.
-- `RoofForm { Flat, Gable, Hip, SawTooth, Mansard, DfHip }` (`ROOF_COUNT = 6`),
+- `RoofForm { Flat, Gable, Hip, SawTooth, Mansard, DfHip, Gambrel, Saltbox, Skillion, HalfHip, Pyramid, Cone, Spire }` (`ROOF_COUNT = 13`),
   `roof_name(r) -> str` (`"df_hip"` for `DfHip`), `roof_index(r) -> u64`.
 - `Style { Brick, Render, Glass, Grid, Warehouse, Civic, Siding }`
   (`STYLE_COUNT = 7`), `style_name(s) -> str`, `style_index(s) -> u64`.
 - `Material { Brick, Render, Glass, Stone, Metal, Wood, Siding }`,
   `material_name(m) -> str`.
-- `VERSION = "0.1.0"`, `version() -> str`.
+- `VERSION = "0.3.1"`, `version() -> str`.
 
 ### Input / output
 

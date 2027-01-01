@@ -36,8 +36,8 @@ priv fn t_lshape() -> Vec<typology.FootPt> {
 }
 
 test "typology: version, enum tables and names" {
-    assert typology.version() == "0.1.0" && typology.VERSION == "0.1.0"
-    assert typology.ARCHETYPE_COUNT == 10u64 && typology.ROOF_COUNT == 6u64 && typology.STYLE_COUNT == 7u64
+    assert typology.version() == "0.3.1" && typology.VERSION == "0.3.1"
+    assert typology.ARCHETYPE_COUNT == 10u64 && typology.ROOF_COUNT == 13u64 && typology.STYLE_COUNT == 7u64
     assert typology.archetype_name(typology.Archetype.DetachedHouse) == "detached_house"
     assert typology.archetype_name(typology.Archetype.WarehouseShed) == "warehouse_shed"
     assert typology.archetype_name(typology.Archetype.GlassTower) == "glass_tower"

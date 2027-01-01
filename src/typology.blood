@@ -12,7 +12,7 @@
 namespace typology
 
 /// Library version.
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.3.1"
 
 /// Library version accessor (`_smoke` pins it).
 pub fn version() -> str { VERSION }
@@ -92,7 +92,7 @@ pub enum Material {
 /// Count of `Archetype` members (histogram length).
 pub const ARCHETYPE_COUNT: u64 = 10u64
 /// Count of `RoofForm` members (histogram length).
-pub const ROOF_COUNT: u64 = 6u64
+pub const ROOF_COUNT: u64 = 13u64
 /// Count of `Style` members (histogram length).
 pub const STYLE_COUNT: u64 = 7u64
 
