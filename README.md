@@ -237,8 +237,10 @@ let s = typology.sample_bundle_summary(xs.view_of())
 
 ## Testing
 
-`tests/typology_tests.blood` (9 tests, `blood check .` + `BLOOD_NO_VERDICT_CACHE=1
-blood test . --release` → 9/9 fresh): version/enum tables, footprint helpers,
+`tests/typology_tests.blood` (9 tests) + `tests/heights_tests.blood` (4) — run from the
+package root because the fixture-reading tests resolve `tests/fixtures/` relative to it:
+`blood check .` + `BLOOD_TEST_TIMEOUT_MS=60000 BLOOD_NO_VERDICT_CACHE=1 blood test tests
+--release` → 13/13 fresh. Coverage: version/enum tables, footprint helpers,
 storeys/height priority, archetype rules, roof rules, style/material/setback/
 parts, provenance mask + from_data, the four real bundles, parse mapping +
 determinism. Fixtures are copies of the app's Wave 11 `tests/fixtures/loc/<site>/buildings.json`
